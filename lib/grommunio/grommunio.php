@@ -36,6 +36,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	private $addressbook;
 	private $folderStatCache;
 	private $impersonateUser;
+	private $removeRequestOnResponse;
 	private $stateFolder;
 	private $userDeviceData;
 
@@ -888,7 +889,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			}
 		}
 
-		$meetingrequest = new Meetingrequest($this->store, $mapimessage, $this->session);
+		// a response from the calendar leaves the request in the inbox, unless the user wants it removed as well
+		$removeRequest = $folderClass != 'Email' && $this->removeRequestOnCalendarResponse();
+		$meetingrequest = new Meetingrequest($this->store, $mapimessage, $this->session, true, $removeRequest);
 
 		if (Request::GetProtocolVersion() <= 14.0 && !$meetingrequest->isMeetingRequest() && !$meetingrequest->isMeetingRequestResponse() && !$meetingrequest->isMeetingCancellation()) {
 			throw new StatusException(sprintf("Grommunio->MeetingResponse('%s','%s', '%s'): Error, attempt to respond to non-meeting request", $requestid, $folderid, $response), SYNC_MEETRESPSTATUS_INVALIDMEETREQ);
@@ -1001,6 +1004,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				$folderentryid = mapi_msgstore_entryidfromsourcekey($this->store, hex2bin($folderid));
 				$folder = mapi_msgstore_openentry($this->store, $folderentryid);
 				mapi_folder_deletemessages($folder, [$reqentryid], 0);
+			}
+			// Meetingrequest removes the request by itself when it answers on the calendar item. Here it was
+			// given the request found in the inbox instead, and only a decline takes that one out of there.
+			elseif ($removeRequest && !empty($entryid) && $meetingrequest->isMeetingRequest()) {
+				$meetingrequest->removeRequestFromInbox();
 			}
 
 			$prefix = '';
@@ -3823,5 +3831,37 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 
 		return $moved;
+	}
+
+	/**
+	 * Returns whether the request mail is to be removed from the inbox as well
+	 * when the user answers a meeting from the calendar.
+	 *
+	 * This is an option of the mailbox, not of the device. It is kept in a named
+	 * property of the LocalFreebusy message of the user's own store, where
+	 * grommunio-web sets it from its calendar settings. Unset means no.
+	 *
+	 * @return bool
+	 */
+	private function removeRequestOnCalendarResponse() {
+		if ($this->removeRequestOnResponse !== null) {
+			return $this->removeRequestOnResponse;
+		}
+		$this->removeRequestOnResponse = false;
+
+		try {
+			$localFreebusy = FreeBusy::getLocalFreeBusyMessage($this->defaultstore);
+			if ($localFreebusy) {
+				$props = getPropIdsFromStrings($this->defaultstore, ["removerequest" => "PT_BOOLEAN:PSETID_GROMOX:delete_meeting_request_on_respond"]);
+				$values = mapi_getprops($localFreebusy, [$props["removerequest"]]);
+				$this->removeRequestOnResponse = ($values[$props["removerequest"]] ?? false) === true;
+			}
+		}
+		catch (MAPIException $e) {
+			$e->setHandled();
+		}
+		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->removeRequestOnCalendarResponse(): %s", Utils::PrintAsString($this->removeRequestOnResponse)));
+
+		return $this->removeRequestOnResponse;
 	}
 }
