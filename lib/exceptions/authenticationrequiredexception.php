@@ -13,4 +13,8 @@ class AuthenticationRequiredException extends HTTPReturnCodeException {
 	protected $httpReturnMessage = "Unauthorized";
 	protected $httpHeaders = ['WWW-Authenticate: Basic realm="GSync"'];
 	protected $showLegal = true;
+
+	public function getHTTPHeaders() {
+		return Request::GetAuthenticationHeaders();
+	}
 }

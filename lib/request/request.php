@@ -54,6 +54,7 @@ class Request {
 	private static $authUser;
 	private static $authDomain;
 	private static $authPassword;
+	private static $bearerToken;
 	private static $impersonatedUser;
 	private static $userIdentifier;
 	private static $asProtocolVersion;
@@ -72,6 +73,10 @@ class Request {
 	 * Initializes request data.
 	 */
 	public static function Initialize() {
+		if (self::GetAuthMode() !== 'legacy') {
+			ini_set('zend.exception_ignore_args', '1');
+		}
+		self::$bearerToken = self::ReadBearerToken($_SERVER);
 		// try to open stdin & stdout
 		self::$input = fopen("php://input", "r");
 		self::$output = fopen("php://output", "w+");
@@ -208,7 +213,7 @@ class Request {
 		}
 
 		if ((defined('ALLOW_IMPERSONATE') && ALLOW_IMPERSONATE && self::$impersonatedUser) === false &&
-		    defined('USE_FULLEMAIL_FOR_LOGIN') && !USE_FULLEMAIL_FOR_LOGIN) {
+			defined('USE_FULLEMAIL_FOR_LOGIN') && !USE_FULLEMAIL_FOR_LOGIN) {
 			self::$authUser = Utils::GetLocalPartFromEmail(self::$authUser);
 		}
 
@@ -289,11 +294,158 @@ class Request {
 		}
 	}
 
+	/*----------------------------------------------------------------------------------------------------------
+	 * Authentication
+	 */
+
 	/**
 	 * @return bool data sent or not
 	 */
 	public static function HasAuthenticationInfo() {
-		return self::$authUser != "" && self::$authPassword != "";
+		return self::IsBearerAuthentication() ||
+			(self::GetAuthMode() !== 'oidc' && self::$authUser != "" && self::$authPassword != "");
+	}
+
+	public static function GetAuthMode() {
+		$mode = defined('OIDC_AUTH_MODE') ? OIDC_AUTH_MODE : 'legacy';
+		if (!in_array($mode, ['legacy', 'mixed', 'oidc'], true)) {
+			throw new FatalMisconfigurationException('Invalid OIDC_AUTH_MODE');
+		}
+		if ($mode !== 'legacy') {
+			$uri = defined('OIDC_AUTHORIZATION_URI') ? OIDC_AUTHORIZATION_URI : '';
+			$parts = is_string($uri) ? parse_url($uri) : false;
+			if (
+				!$parts || ($parts['scheme'] ?? '') !== 'https' || empty($parts['host']) ||
+				isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment']) ||
+				preg_match('/[\x00-\x20\x7f"\\\]/', $uri)
+			) {
+				throw new FatalMisconfigurationException('OIDC_AUTHORIZATION_URI must be an HTTPS authorization endpoint');
+			}
+			if (defined('USE_FULLEMAIL_FOR_LOGIN') && !USE_FULLEMAIL_FOR_LOGIN) {
+				throw new FatalMisconfigurationException('OIDC requires USE_FULLEMAIL_FOR_LOGIN');
+			}
+		}
+
+		return $mode;
+	}
+
+	/**
+	 * Some clients abort account setup as soon as a Bearer challenge appears
+	 * instead of falling back to Basic. The Gmail app is one of them. User
+	 * agents listed in OIDC_BASIC_ONLY_USER_AGENTS get the legacy policy in
+	 * mixed mode; the oidc policy still rejects them.
+	 */
+	public static function GetEffectiveAuthMode(array $server) {
+		$mode = self::GetAuthMode();
+		if ($mode !== 'mixed') {
+			return $mode;
+		}
+		$prefixes = defined('OIDC_BASIC_ONLY_USER_AGENTS') ? OIDC_BASIC_ONLY_USER_AGENTS : ['Android-Mail/'];
+		if (!is_array($prefixes)) {
+			throw new FatalMisconfigurationException('OIDC_BASIC_ONLY_USER_AGENTS must be an array of user agent prefixes');
+		}
+		$agent = $server['HTTP_USER_AGENT'] ?? '';
+		foreach ($prefixes as $prefix) {
+			if (!is_string($prefix) || $prefix === '') {
+				throw new FatalMisconfigurationException('OIDC_BASIC_ONLY_USER_AGENTS must be an array of user agent prefixes');
+			}
+			if (is_string($agent) && str_starts_with($agent, $prefix)) {
+				return 'legacy';
+			}
+		}
+
+		return $mode;
+	}
+
+	public static function ReadBearerToken(array $server) {
+		$mode = self::GetEffectiveAuthMode($server);
+		$header = $server['HTTP_AUTHORIZATION'] ?? $server['REDIRECT_HTTP_AUTHORIZATION'] ?? null;
+		if (
+			isset($server['HTTP_AUTHORIZATION'], $server['REDIRECT_HTTP_AUTHORIZATION']) &&
+			$server['HTTP_AUTHORIZATION'] !== $server['REDIRECT_HTTP_AUTHORIZATION']
+		) {
+			throw new AuthenticationRequiredException('Conflicting authorization headers');
+		}
+		if ($header === null || (is_string($header) && preg_match('/^Basic /i', $header))) {
+			return null;
+		}
+		if (
+			$mode === 'legacy' || !is_string($header) || strlen($header) > 65543 ||
+			!preg_match('/^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/iD', $header, $matches) ||
+			isset($server['PHP_AUTH_USER']) || isset($server['PHP_AUTH_PW'])
+		) {
+			// Name the scheme and size only; the credential itself is never logged.
+			$scheme = is_string($header) && preg_match('/^([A-Za-z0-9-]{1,20})/', $header, $m) ? $m[1] : 'none';
+			throw new AuthenticationRequiredException(sprintf(
+				'Invalid bearer authorization (scheme %s, %d bytes)',
+				$scheme,
+				is_string($header) ? strlen($header) : 0
+			));
+		}
+		if (!in_array(strtolower((string) ($server['HTTPS'] ?? '')), ['on', '1'], true)) {
+			throw new AuthenticationRequiredException('Bearer authentication requires HTTPS');
+		}
+
+		return $matches[1];
+	}
+
+	public static function IsBearerAuthentication() {
+		return self::$bearerToken !== null;
+	}
+
+	public static function GetBearerToken() {
+		return self::$bearerToken;
+	}
+
+	public static function SetAuthenticatedUser($username) {
+		if (
+			!self::IsBearerAuthentication() || !is_string($username) || $username === '' ||
+			(self::$getUser !== null && self::$getUser !== '' && strcasecmp(self::$getUser, $username) !== 0)
+		) {
+			throw new AuthenticationRequiredException('Bearer mailbox identity does not match the request');
+		}
+		self::$authUser = self::$authUserString = self::$getUser = strtolower($username);
+		self::$authDomain = substr($username, (int) strrpos($username, '@') + 1);
+		self::$authPassword = null;
+		self::$impersonatedUser = false;
+		self::$userIdentifier = null;
+	}
+
+	/** Enforce the certificate policy before opening the authenticated mailbox. */
+	public static function CheckCertificateOwner() {
+		if (
+			defined('CERTIFICATE_OWNER_PARAMETER') && isset($_SERVER[CERTIFICATE_OWNER_PARAMETER]) &&
+			strcasecmp((string) $_SERVER[CERTIFICATE_OWNER_PARAMETER], (string) self::GetAuthUser()) !== 0
+		) {
+			throw new AuthenticationRequiredException('Access denied. Authentication must match the certificate owner');
+		}
+	}
+
+	public static function GetAuthenticationHeaders() {
+		$mode = self::GetEffectiveAuthMode($_SERVER);
+		$headers = [];
+		if ($mode !== 'legacy') {
+			// Exchange's challenge shape and order: Outlook's AutoDetect service decides from this text alone.
+			$clientId = defined('OIDC_CLIENT_ID') ? OIDC_CLIENT_ID : '00000002-0000-0ff1-ce00-000000000000';
+			if (!is_string($clientId) || !preg_match('/^[A-Za-z0-9._:-]{1,64}$/', $clientId)) {
+				throw new FatalMisconfigurationException('OIDC_CLIENT_ID must be a plain client identifier');
+			}
+			$bearer = 'client_id="' . $clientId . '"';
+			$issuers = defined('OIDC_TRUSTED_ISSUERS') ? OIDC_TRUSTED_ISSUERS : '';
+			if ($issuers !== '') {
+				if (!is_string($issuers) || preg_match('/[\x00-\x20\x7f"\\]/', $issuers) || strlen($issuers) > 512) {
+					throw new FatalMisconfigurationException('OIDC_TRUSTED_ISSUERS must be a plain issuer list');
+				}
+				$bearer .= ', trusted_issuers="' . $issuers . '"';
+			}
+			$bearer .= ', token_types="app_asserted_user_v1 service_asserted_app_v1"';
+			$headers[] = 'WWW-Authenticate: Bearer ' . $bearer . ', authorization_uri="' . OIDC_AUTHORIZATION_URI . '"';
+		}
+		if ($mode !== 'oidc') {
+			$headers[] = 'WWW-Authenticate: Basic realm="GSync"';
+		}
+
+		return $headers;
 	}
 
 	/*----------------------------------------------------------------------------------------------------------
@@ -333,7 +485,7 @@ class Request {
 	 * @return bool|string false if not available
 	 */
 	public static function GetGETUser() {
-		return self::$getUser ?? self::UNKNOWN;
+		return self::$getUser ?? (self::IsBearerAuthentication() ? '' : self::UNKNOWN);
 	}
 
 	/**

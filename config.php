@@ -43,16 +43,27 @@ define("CERTIFICATE_OWNER_PARAMETER", "SSL_CLIENT_S_DN_CN");
  */
 define('USE_FULLEMAIL_FOR_LOGIN', true);
 
+// Authentication policy: legacy, mixed, or oidc.
+define('OIDC_AUTH_MODE', 'legacy');
+// Public HTTPS authorization endpoint, required when OIDC is enabled.
+define('OIDC_AUTHORIZATION_URI', '');
+// Client identifier in the Bearer challenge, Exchange's value by default; Outlook's AutoDetect expects it.
+// define('OIDC_CLIENT_ID', '00000002-0000-0ff1-ce00-000000000000');
+// Optional trusted_issuers hint in the Bearer challenge, for example 'http://mail.example.com/adfs/services/trust@example.com'.
+// define('OIDC_TRUSTED_ISSUERS', '');
+// Clients that abort account setup when they see a Bearer challenge receive the legacy policy in mixed mode.
+define('OIDC_BASIC_ONLY_USER_AGENTS', ['Android-Mail/']);
+
 /*
  * Allow users with full permissions to open a full shared store on a mobile device.
  * The login name is composed of the user that is authenticating separated with the user to be
  * impersonated without the domain name with a single '!', like
  *   impersonated-user!auth-user@domain.com
- * 
+ *
  * When the impersonated and auth user have different domains you need to supply the
  * domain too and replace the '@' from the impersonated mailbox with a '!' aswell, like
  *   impersonated-user!test.com!auth-user@domain.com
- * 
+ *
  * The password is of course of the authenticating user.
  * Full store permissions are required for the mobile to sync correctly.
  */

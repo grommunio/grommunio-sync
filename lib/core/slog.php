@@ -118,6 +118,13 @@ class SLog {
 		self::getLogger()->SpecialLogUser();
 	}
 
+	/** Refresh the identity after a Bearer token supplies the canonical mailbox. */
+	public static function RefreshAuthenticatedUser() {
+		$logger = self::getLogger();
+		$logger->SetUser(Request::GetGETUser());
+		$logger->SetAuthUser(Request::GetAuthUser());
+	}
+
 	/**
 	 * Returns the logger object. If no logger has been initialized, FileLog will be initialized and returned.
 	 *

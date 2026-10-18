@@ -35,9 +35,13 @@ abstract class RequestProcessor {
 	public static function Authenticate() {
 		self::$userIsAuthenticated = false;
 
-		// when a certificate is sent, allow authentication only as the certificate owner
-		if (defined("CERTIFICATE_OWNER_PARAMETER") && isset($_SERVER[CERTIFICATE_OWNER_PARAMETER]) && strtolower((string) $_SERVER[CERTIFICATE_OWNER_PARAMETER]) != strtolower(Request::GetAuthUser())) {
-			throw new AuthenticationRequiredException(sprintf("Access denied. Access is allowed only for the certificate owner '%s'", $_SERVER[CERTIFICATE_OWNER_PARAMETER]));
+		if (!Request::HasAuthenticationInfo()) {
+			throw new AuthenticationRequiredException('Authentication is required');
+		}
+		// Basic already carries its authenticated name; reject before backend work.
+		// Bearer receives its canonical identity inside the backend's OIDC login.
+		if (!Request::IsBearerAuthentication()) {
+			Request::CheckCertificateOwner();
 		}
 
 		if (Utils::IsImpersonatedConnection()) {
@@ -48,6 +52,8 @@ abstract class RequestProcessor {
 		if ($backend->Logon(Request::GetAuthUser(), Request::GetAuthDomain(), Request::GetAuthPassword()) == false) {
 			throw new AuthenticationRequiredException("Access denied. Username or password incorrect");
 		}
+
+		Request::CheckCertificateOwner();
 
 		// mark this request as "authenticated"
 		self::$userIsAuthenticated = true;
