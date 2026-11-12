@@ -1715,6 +1715,9 @@ class MAPIProvider {
 		// unset the reminder
 		else {
 			$props[$appointmentprops["reminderset"]] = false;
+			if (!isset($oldProps[$appointmentprops["remindertime"]])) {
+				$props[$appointmentprops["remindertime"]] = 0;
+			}
 		}
 
 		if (isset($appointment->asbody)) {
@@ -1988,6 +1991,11 @@ class MAPIProvider {
 			(isset($appointment->subject) && $appointment->subject != ($oldProps[$appointmentprops["subject"]] ?? "")) ||
 			(isset($props[$appointmentprops["location"]]) && $props[$appointmentprops["location"]] != ($oldProps[$appointmentprops["location"]] ?? "")) ||
 			$this->isBodyChanged($mapimessage, $props, $oldProps, $appointmentprops);
+
+		$times = mapi_getprops($mapimessage, [PR_CLIENT_SUBMIT_TIME, PR_CREATION_TIME]);
+		if (!isset($times[PR_CLIENT_SUBMIT_TIME])) {
+			$props[PR_CLIENT_SUBMIT_TIME] = $times[PR_CREATION_TIME] ?? time();
+		}
 
 		$this->deleteStaleRtf($mapimessage, $props, $appointmentprops);
 		mapi_setprops($mapimessage, $props);
