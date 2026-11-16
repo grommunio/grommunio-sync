@@ -873,7 +873,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 
 			$inboxcontents = mapi_folder_getcontentstable($folder);
 
-			$rows = mapi_table_queryallrows($inboxcontents, [PR_ENTRYID, PR_SOURCE_KEY], $restrict);
+			$rows = mapi_table_queryallrows($inboxcontents, [PR_ENTRYID, PR_SOURCE_KEY, PR_MESSAGE_CLASS, $props["appSeqNr"], $props["ownercriticalchange"]], $restrict);
+
+			// a changed meeting has several requests, answer the latest one
+			$rank = fn ($row) => [
+				stripos($row[PR_MESSAGE_CLASS] ?? '', 'IPM.Schedule.Meeting.Request') === 0,
+				$row[$props["appSeqNr"]] ?? 0,
+				$row[$props["ownercriticalchange"]] ?? 0,
+			];
+			usort($rows, fn ($a, $b) => $rank($b) <=> $rank($a));
 
 			// AS 14.0 and older can only respond to a MR in the Inbox!
 			if (empty($rows) && Request::GetProtocolVersion() <= 14.0) {
@@ -881,11 +889,16 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			}
 			if (!empty($rows)) {
 				SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->MeetingResponse found meeting request in the inbox with ID: %s", bin2hex((string) $rows[0][PR_SOURCE_KEY])));
-				$reqentryid = $rows[0][PR_ENTRYID];
-				$mapimessage = mapi_msgstore_openentry($this->store, $reqentryid);
+				$inboxmessage = mapi_msgstore_openentry($this->store, $rows[0][PR_ENTRYID]);
 
-				// As we are using an MR from the inbox, when finishing we need to search for the resulting calendar item!
-				$searchForResultCalendarItem = true;
+				// an outdated request can't be answered, use the calendar item (AS 14.0 and older need the request)
+				if (Request::GetProtocolVersion() <= 14.0 || !(new Meetingrequest($this->store, $inboxmessage, $this->session))->isMeetingOutOfDate()) {
+					$reqentryid = $rows[0][PR_ENTRYID];
+					$mapimessage = $inboxmessage;
+
+					// As we are using an MR from the inbox, when finishing we need to search for the resulting calendar item!
+					$searchForResultCalendarItem = true;
+				}
 			}
 		}
 
