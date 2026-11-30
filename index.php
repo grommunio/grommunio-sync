@@ -30,6 +30,10 @@ try {
 	GSync::CheckConfig();
 	Request::Initialize();
 	SLog::Initialize();
+	GSync::CheckAdvancedConfig();
+	if (Request::IsBearerAuthentication()) {
+		RequestProcessor::Authenticate();
+	}
 
 	SLog::Write(LOGLEVEL_DEBUG, "-------- Start");
 	SLog::Write(
@@ -54,14 +58,14 @@ try {
 		);
 	}
 
-	GSync::CheckAdvancedConfig();
-
 	// Process request headers and look for AS headers
 	Request::ProcessHeaders();
 
 	// Stop here if this is an OPTIONS request
 	if (Request::IsMethodOPTIONS()) {
-		RequestProcessor::Authenticate();
+		if (!RequestProcessor::isUserAuthenticated()) {
+			RequestProcessor::Authenticate();
+		}
 
 		throw new NoPostRequestException("Options request", NoPostRequestException::OPTIONS_REQUEST);
 	}
@@ -95,7 +99,7 @@ try {
 	}
 
 	// most commands require an authenticated user
-	if (GSync::CommandNeedsAuthentication(Request::GetCommandCode())) {
+	if (GSync::CommandNeedsAuthentication(Request::GetCommandCode()) && !RequestProcessor::isUserAuthenticated()) {
 		RequestProcessor::Authenticate();
 	}
 
@@ -213,7 +217,7 @@ catch (Exception $ex) {
 		if ($ex instanceof GSyncException) {
 			header('HTTP/1.1 ' . $ex->getHTTPCodeString());
 			foreach ($ex->getHTTPHeaders() as $h) {
-				header($h);
+				header($h, false);
 			}
 		}
 		// something really unexpected happened!
@@ -247,6 +251,10 @@ catch (Exception $ex) {
 	elseif (!($ex instanceof GSyncException) || $ex->showLegalNotice()) {
 		$cmdinfo = (Request::GetCommand()) ? sprintf(" processing command <i>%s</i>", Request::GetCommand()) : "";
 		$extrace = $ex->getTrace();
+		foreach ($extrace as &$frame) {
+			unset($frame['args']);
+		}
+		unset($frame);
 		$trace = (!empty($extrace)) ? "\n\nTrace:\n" . print_r($extrace, 1) : "";
 		GSync::PrintGrommunioSyncLegal($exclass . $cmdinfo, sprintf('<pre>%s</pre>', $ex->getMessage() . $trace));
 	}

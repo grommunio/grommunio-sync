@@ -111,6 +111,35 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * @throws AuthenticationRequiredException
 	 */
 	public function Logon($user, $domain, $pass) {
+		$bearer = Request::GetBearerToken();
+		if ($bearer !== null) {
+			if (!function_exists('mapi_logon_oidc')) {
+				throw new FatalMisconfigurationException('OIDC requires PHP-MAPI with mapi_logon_oidc');
+			}
+
+			try {
+				$canonical = null;
+				$this->session = @mapi_logon_oidc($bearer, (string) Request::GetGETUser(), $canonical);
+			}
+			catch (MAPIException $ex) {
+				throw new AuthenticationRequiredException('Bearer authentication failed');
+			}
+			if (!$this->session) {
+				if (mapi_last_hresult() == MAPI_E_NETWORK_ERROR) {
+					throw new ServiceUnavailableException('Error connecting to gromox-zcore (OIDC login)');
+				}
+
+				return false;
+			}
+			Request::SetAuthenticatedUser($canonical);
+			Request::CheckCertificateOwner();
+			SLog::RefreshAuthenticatedUser();
+			$user = $canonical;
+		}
+		elseif (Request::GetAuthMode() === 'oidc') {
+			return false;
+		}
+
 		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->Logon(): Trying to authenticate user '%s'..", $user));
 
 		$this->mainUser = strtolower((string) $user);
@@ -132,7 +161,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$deviceId = Request::GetDeviceID();
 
 		try {
-			$this->session = @mapi_logon_zarafa($this->mainUser, $pass, MAPI_SERVER, null, null, 0);
+			if ($bearer === null) {
+				$this->session = @mapi_logon_zarafa($this->mainUser, $pass, MAPI_SERVER, null, null, 0);
+			}
 
 			if (mapi_last_hresult()) {
 				SLog::Write(LOGLEVEL_ERROR, sprintf("Grommunio->Logon(): login failed with error code: 0x%X", mapi_last_hresult()));

@@ -19,6 +19,11 @@ class FileLog extends Log {
 	 */
 	public function __construct() {}
 
+	public function SetAuthUser($value) {
+		parent::SetAuthUser($value);
+		$this->log_to_user_file = false;
+	}
+
 	/**
 	 * Get the log user file.
 	 *
@@ -65,13 +70,13 @@ class FileLog extends Log {
 
 		if ($includeUserDevice) {
 			// when the users differ, we need to log both
-				if (strcasecmp($this->GetAuthUser(), $this->GetUser()) == 0) {
-					$log .= ' [' . $this->GetUser() . ']';
-				}
-				else {
-					$log .= ' [' . $this->GetUser() . Request::IMPERSONATE_DELIM . $this->GetAuthUser() . ']';
-				}
+			if (strcasecmp($this->GetAuthUser(), $this->GetUser()) == 0) {
+				$log .= ' [' . $this->GetUser() . ']';
 			}
+			else {
+				$log .= ' [' . $this->GetUser() . Request::IMPERSONATE_DELIM . $this->GetAuthUser() . ']';
+			}
+		}
 		if ($includeUserDevice && (LOGLEVEL >= LOGLEVEL_DEVICEID || (LOGUSERLEVEL >= LOGLEVEL_DEVICEID && $this->IsAuthUserInSpecialLogUsers()))) {
 			$log .= ' [' . $this->GetDevid() . ']';
 		}
