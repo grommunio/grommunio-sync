@@ -180,7 +180,16 @@ class Request {
 
 		// authUser & authPassword are unfiltered!
 		// split username & domain if received as one
-		if (isset($_SERVER['PHP_AUTH_USER'])) {
+		if (self::IsBearerAuthentication()) {
+			// This is only the claimed login name, just like PHP_AUTH_USER for Basic.
+			// Gromox verifies the token later, at the normal authentication point.
+			self::$authUserString = self::ReadBearerUsername(self::$bearerToken);
+			self::$authPassword = null;
+			if (!isset(self::$getUser)) {
+				self::$getUser = self::$authUserString;
+			}
+		}
+		elseif (isset($_SERVER['PHP_AUTH_USER'])) {
 			[self::$authUserString, self::$authDomain] = Utils::SplitDomainUser($_SERVER['PHP_AUTH_USER']);
 			self::$authPassword = $_SERVER['PHP_AUTH_PW'] ?? "";
 		}
@@ -189,7 +198,7 @@ class Request {
 		self::$authUser = self::$authUserString;
 		self::$impersonatedUser = false;
 
-		if (defined('ALLOW_IMPERSONATE') && ALLOW_IMPERSONATE && stripos((string) self::$authUserString, self::IMPERSONATE_DELIM) !== false) {
+		if (!self::IsBearerAuthentication() && defined('ALLOW_IMPERSONATE') && ALLOW_IMPERSONATE && stripos((string) self::$authUserString, self::IMPERSONATE_DELIM) !== false) {
 			$parts = explode(self::IMPERSONATE_DELIM, self::$authUserString);
 			if (count($parts) === 2) {
 				[$impersonatedUser, $authUser] = $parts;
@@ -324,6 +333,10 @@ class Request {
 			if (defined('USE_FULLEMAIL_FOR_LOGIN') && !USE_FULLEMAIL_FOR_LOGIN) {
 				throw new FatalMisconfigurationException('OIDC requires USE_FULLEMAIL_FOR_LOGIN');
 			}
+			$claim = defined('OIDC_USERID_CLAIM') ? OIDC_USERID_CLAIM : 'preferred_username';
+			if (!is_string($claim) || $claim === '') {
+				throw new FatalMisconfigurationException('OIDC_USERID_CLAIM must be a non-empty claim name');
+			}
 		}
 
 		return $mode;
@@ -389,6 +402,19 @@ class Request {
 		return $matches[1];
 	}
 
+	/** Read an unverified login name; this does not authenticate the request. */
+	private static function ReadBearerUsername($token) {
+		$claim = defined('OIDC_USERID_CLAIM') ? OIDC_USERID_CLAIM : 'preferred_username';
+		$payload = base64_decode(strtr(explode('.', $token)[1], '-_', '+/'), true);
+		$claims = $payload === false ? null : json_decode($payload);
+		$username = is_object($claims) ? ($claims->{$claim} ?? null) : null;
+		if (!is_string($username) || $username === '' || strlen($username) > 1024 || preg_match('/[\x00-\x20\x7f]/', $username)) {
+			throw new AuthenticationRequiredException(sprintf("Bearer token lacks a usable '%s' claim", $claim));
+		}
+
+		return strtolower($username);
+	}
+
 	public static function IsBearerAuthentication() {
 		return self::$bearerToken !== null;
 	}
@@ -400,6 +426,7 @@ class Request {
 	public static function SetAuthenticatedUser($username) {
 		if (
 			!self::IsBearerAuthentication() || !is_string($username) || $username === '' ||
+			(self::$authUserString !== null && self::$authUserString !== '' && strcasecmp(self::$authUserString, $username) !== 0) ||
 			(self::$getUser !== null && self::$getUser !== '' && strcasecmp(self::$getUser, $username) !== 0)
 		) {
 			throw new AuthenticationRequiredException('Bearer mailbox identity does not match the request');

@@ -47,6 +47,8 @@ define('USE_FULLEMAIL_FOR_LOGIN', true);
 define('OIDC_AUTH_MODE', 'legacy');
 // Public HTTPS authorization endpoint, required when OIDC is enabled.
 define('OIDC_AUTHORIZATION_URI', '');
+// Username claim for logging and provisioning; must match Gromox's oidc_userid_claim.
+define('OIDC_USERID_CLAIM', 'preferred_username');
 // Client identifier in the Bearer challenge, Exchange's value by default; Outlook's AutoDetect expects it.
 // define('OIDC_CLIENT_ID', '00000002-0000-0ff1-ce00-000000000000');
 // Optional trusted_issuers hint in the Bearer challenge, for example 'http://mail.example.com/adfs/services/trust@example.com'.

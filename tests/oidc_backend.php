@@ -111,19 +111,20 @@ function requestField($field, $value) {
 }
 ini_set('memory_limit', '-1');
 $_GET = ['Cmd' => 'Sync', 'DeviceId' => 'fixture', 'DeviceType' => 'Test'];
-$_SERVER = ['REQUEST_METHOD' => 'POST', 'HTTP_AUTHORIZATION' => 'Bearer a.b.c', 'HTTPS' => 'on'];
+$payload = rtrim(strtr(base64_encode(json_encode(['preferred_username' => 'MAILBOX@example.test'])), '+/', '-_'), '=');
+$_SERVER = ['REQUEST_METHOD' => 'POST', 'HTTP_AUTHORIZATION' => 'Bearer e30.' . $payload . '.c2ln', 'HTTPS' => 'on'];
 set_error_handler(static function ($number, $message) {
 	throw new ErrorException($message, 0, $number);
 });
 Request::Initialize();
 SLog::Initialize();
 $logger = (new ReflectionProperty(SLog::class, 'logger'))->getValue();
-check($logger->GetAuthUser() === false && $logger->GetUser() === '', 'logger starts without a claimed identity');
+check($logger->GetAuthUser() === 'mailbox@example.test' && $logger->GetUser() === 'mailbox@example.test', 'logger starts with the provisional token identity');
 $_SERVER['SSL_CLIENT_S_DN_CN'] = 'other@example.test';
 expect(AuthenticationRequiredException::class, fn () => (new Grommunio())->Logon(false, false, false));
 check($loginCalls === 1 && $storeCalls === 0, 'canonical token identity checked against certificate before any store access');
-check($lastHint === '', 'absent username hint sent empty to verifier');
-check($logger->GetAuthUser() === false, 'certificate rejection does not label logging as authenticated');
+check($lastHint === 'mailbox@example.test', 'derived username is sent as a consistency hint to the verifier');
+check($logger->GetAuthUser() === 'mailbox@example.test', 'certificate rejection leaves the provisional log name unchanged');
 $_SERVER['SSL_CLIENT_S_DN_CN'] = 'MAILBOX@example.test';
 requestField('getUser', null);
 expect(StoreAccessReached::class, fn () => (new Grommunio())->Logon(false, false, false));
@@ -136,6 +137,11 @@ foreach (['other@example.test', '0'] as $hint) {
 	expect(AuthenticationRequiredException::class, fn () => (new Grommunio())->Logon(false, false, false));
 	check($lastHint === $hint && $storeCalls === 1, 'mismatching user hint cannot cause mailbox access');
 }
+requestField('getUser', 'mailbox@example.test');
+requestField('authUserString', 'other@example.test');
+expect(AuthenticationRequiredException::class, fn () => (new Grommunio())->Logon(false, false, false));
+check($storeCalls === 1, 'a different provisional login name cannot cause mailbox access');
+requestField('authUserString', 'mailbox@example.test');
 requestField('getUser', null);
 $loginMode = 'reject';
 check((new Grommunio())->Logon(false, false, false) === false && $storeCalls === 1, 'rejected token never opens a mailbox');

@@ -4,17 +4,31 @@
 // SPDX-FileCopyrightText: Copyright 2026 grommunio GmbH
 
 if ($argc === 1) {
-	foreach (['legacy', 'mixed', 'oidc', 'bad-mode', 'bad-uri', 'bad-login-mode'] as $mode) {
+	foreach (['legacy', 'mixed', 'oidc', 'custom-claim', 'bad-mode', 'bad-uri', 'bad-login-mode', 'bad-claim-empty', 'bad-claim-type'] as $mode) {
 		passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' ' . escapeshellarg($mode), $status);
 		if ($status) {
 			exit($status);
 		}
 	}
 	passthru(escapeshellarg(PHP_BINARY) . ' -n ' . escapeshellarg(__DIR__ . '/oidc_backend.php'), $status);
+	if ($status) {
+		exit($status);
+	}
+	passthru(escapeshellarg(PHP_BINARY) . ' -n ' . escapeshellarg(__DIR__ . '/oidc_provisioning.php'), $status);
 
 	exit($status);
 }
 $case = $argv[1];
+if ($case === 'custom-claim') {
+	define('OIDC_USERID_CLAIM', 'mailbox');
+	$case = 'mixed';
+}
+elseif ($case === 'bad-claim-empty') {
+	define('OIDC_USERID_CLAIM', '');
+}
+elseif ($case === 'bad-claim-type') {
+	define('OIDC_USERID_CLAIM', []);
+}
 define('OIDC_AUTH_MODE', $case === 'bad-mode' ? 'invalid' : ($case === 'legacy' ? 'legacy' : ($case === 'mixed' ? 'mixed' : 'oidc')));
 define('OIDC_AUTHORIZATION_URI', $case === 'bad-uri' ? "https://login.example/\r\nInjected: value" : 'https://login.example/auth/realms/grommunio/protocol/openid-connect/auth');
 define('USE_FULLEMAIL_FOR_LOGIN', $case !== 'bad-login-mode');
@@ -62,6 +76,15 @@ function setRequest($name, $value) {
 	$prop = new ReflectionProperty(Request::class, $name);
 	$prop->setValue(null, $value);
 }
+function initializeBearer($payload, $query = []) {
+	foreach (['getUser', 'authUser', 'authUserString', 'authDomain', 'authPassword', 'impersonatedUser', 'userIdentifier'] as $field) {
+		setRequest($field, null);
+	}
+	$encoded = rtrim(strtr(base64_encode($payload), '+/', '-_'), '=');
+	$_SERVER = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJSUzI1NiJ9.' . $encoded . '.c2ln', 'HTTPS' => 'on', 'REQUEST_METHOD' => 'POST'];
+	$_GET = $query + ['Cmd' => 'Sync', 'DeviceId' => 'fixture', 'DeviceType' => 'Test'];
+	Request::Initialize();
+}
 if (str_starts_with($case, 'bad-')) {
 	reject(fn () => Request::GetAuthMode(), FatalMisconfigurationException::class);
 	echo "{$case}: configuration fails closed\n";
@@ -87,25 +110,46 @@ if ($case === 'mixed') {
 	check(str_contains($gmailHeaders, 'Basic ') && !str_contains($gmailHeaders, 'Bearer '), 'Basic-only client is not challenged with Bearer');
 }
 check(Request::ReadBearerToken(['HTTP_AUTHORIZATION' => 'Basic YTpi']) === null, 'Basic handled separately');
-$valid = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln', 'HTTPS' => 'on'];
+$usernameClaim = defined('OIDC_USERID_CLAIM') ? OIDC_USERID_CLAIM : 'preferred_username';
+$claims = json_encode([$usernameClaim => 'MAILBOX@example.com', 'exp' => 1]);
+$valid = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJSUzI1NiJ9.' . rtrim(strtr(base64_encode($claims), '+/', '-_'), '=') . '.c2ln', 'HTTPS' => 'on'];
 if ($case === 'legacy') {
 	reject(fn () => Request::ReadBearerToken($valid));
 }
 else {
-	$_SERVER = $valid + ['REQUEST_METHOD' => 'POST'];
-	$_GET = ['Cmd' => 'Sync', 'DeviceId' => 'fixture', 'DeviceType' => 'Test'];
 	set_error_handler(static function ($number, $message) {
 		throw new ErrorException($message, 0, $number);
 	});
 
 	try {
-		Request::Initialize();
+		initializeBearer($claims);
+		check(Request::GetAuthUser() === 'mailbox@example.com' && Request::GetAuthUserString() === 'mailbox@example.com', 'unverified username claim supplies the login name');
+		check(Request::GetUser() === 'mailbox@example.com' && Request::GetGETUser() === 'mailbox@example.com', 'missing request username uses the token claim for provisioning');
+		check(Request::GetAuthDomain() === 'example.com' && Request::GetAuthPassword() === false, 'Bearer identity has a domain and no password');
+		check(!RequestProcessor::isUserAuthenticated(), 'parsing an expired token with a fake signature does not authenticate');
+		if ($usernameClaim !== 'preferred_username') {
+			initializeBearer(json_encode([$usernameClaim => 'MAILBOX@example.com', 'preferred_username' => 'other@example.com']));
+			check(Request::GetAuthUser() === 'mailbox@example.com', 'configured claim takes precedence over preferred_username');
+			reject(fn () => initializeBearer(json_encode(['preferred_username' => 'mailbox@example.com'])));
+		}
+		initializeBearer($claims, ['User' => 'OTHER@example.com']);
+		check(Request::GetGETUser() === 'other@example.com' && Request::GetAuthUser() === 'mailbox@example.com', 'explicit request username is preserved separately');
+		reject(fn () => Request::SetAuthenticatedUser('mailbox@example.com'));
+		reject(fn () => Request::SetAuthenticatedUser('other@example.com'));
+		initializeBearer(json_encode([$usernameClaim => 'shared!MAILBOX@example.com']));
+		check(Request::GetAuthUser() === 'shared!mailbox@example.com' && !Request::GetImpersonatedUser(), 'Bearer username never enables Basic impersonation');
+		foreach (['{}', '[]', 'null', 'true', '"mailbox@example.com"', '{', '{"preferred_username":"\xff"}'] as $payload) {
+			reject(fn () => initializeBearer($payload, ['User' => 'mailbox@example.com']));
+		}
+		foreach ([null, false, 123, [], (object) [], '', "mailbox\0@example.com", "mailbox\n@example.com", 'mailbox @example.com', str_repeat('a', 1025)] as $username) {
+			reject(fn () => initializeBearer(json_encode([$usernameClaim => $username]), ['User' => 'mailbox@example.com']));
+		}
+		initializeBearer($claims);
 	}
 	finally {
 		restore_error_handler();
 	}
-	check(Request::IsBearerAuthentication() && Request::GetAuthUser() === false, 'initialize bearer without Basic username, including impersonation-enabled configurations');
-	check(Request::GetGETUser() === '' && Request::GetDeviceID() === 'fixture', 'initialize preserves missing user hint and device identity');
+	check(Request::IsBearerAuthentication() && Request::GetDeviceID() === 'fixture', 'initialize preserves Bearer mode and device identity');
 	check(Request::ReadBearerToken($valid) === substr($valid['HTTP_AUTHORIZATION'], 7), 'pass token unchanged to verifier');
 	foreach (['', 'off', '0'] as $https) {
 		reject(fn () => Request::ReadBearerToken(array_replace($valid, ['HTTPS' => $https])));
@@ -118,8 +162,8 @@ else {
 		reject(fn () => Request::ReadBearerToken(array_replace($valid, ['HTTP_AUTHORIZATION' => $bad])));
 	}
 	setRequest('bearerToken', Request::ReadBearerToken($valid));
-	check(Request::HasAuthenticationInfo(), 'bearer does not require password or username hint');
-	check(Request::GetGETUser() === '', 'missing binary-query username can be derived');
+	check(Request::HasAuthenticationInfo(), 'bearer does not require a password');
+	check(Request::GetGETUser() === 'mailbox@example.com', 'missing query username is derived before login');
 	setRequest('getUser', 'other@example.com');
 	reject(fn () => Request::SetAuthenticatedUser('mailbox@example.com'));
 	setRequest('getUser', '0');
@@ -172,4 +216,4 @@ else {
 	RequestProcessor::Authenticate();
 	check(GSync::$backend->calls === 1 && RequestProcessor::isUserAuthenticated(), 'matching Basic certificate allows backend login');
 }
-echo "{$case}: {$checks} OIDC request checks passed\n";
+echo "{$argv[1]}: {$checks} OIDC request checks passed\n";
