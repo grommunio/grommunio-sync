@@ -22,6 +22,7 @@ In the Sync configuration, set:
    define('OIDC_AUTH_MODE', 'mixed');
    define('OIDC_AUTHORIZATION_URI',
        'https://mail.example.com/adfs/oauth2/authorize');
+   define('OIDC_USERID_CLAIM', 'preferred_username');
    define('USE_FULLEMAIL_FOR_LOGIN', true);
 
 ``legacy`` preserves password authentication. ``mixed`` accepts passwords and
@@ -50,11 +51,27 @@ The selected mode applies to every request, including ``OPTIONS``.
 Identity and client support
 ---------------------------
 
-Gromox verifies the token before Sync uses its mailbox identity or opens device
-state. The account must have the EAS privilege. A supplied request username must
-match the verified canonical mailbox; when omitted, Sync obtains it from
-Gromox. Bearer requests do not support the password login's impersonation syntax.
-Certificate-owner restrictions still apply.
+Sync reads the claim configured by ``OIDC_USERID_CLAIM`` from the JWT payload
+during request initialization, without verifying the token. The setting defaults
+to ``preferred_username``, including when omitted from an existing configuration,
+and must match Gromox's ``oidc_userid_claim``. As with the username in Basic
+authentication, this is a claimed login name for logging and provisioning
+lookups; it does not authenticate the request. An omitted ``User`` parameter
+defaults to that name. The token must contain a usable string in the configured
+claim.
+
+Authentication follows the original request sequence: after the start log and
+configuration checks, ``OPTIONS`` authenticates at its handling point, normal
+commands authenticate before processing, and ``Provision`` authenticates only
+when no wipe is pending. Pending wipe delivery and acknowledgement can proceed
+with an expired or rejected token, provided its claimed username can be parsed.
+Wipe delivery requires the device to continue sending ActiveSync requests.
+
+At login, Gromox verifies the token and requires the account's EAS privilege
+before Sync opens mailbox data or normal device state. The claimed login name
+and any supplied request username must match the verified canonical mailbox.
+Bearer requests do not support the password login's impersonation syntax.
+Certificate-owner restrictions still apply to the verified identity.
 
 Android and Apple mail applications differ in their custom-provider support.
 Gromox's ``doc/oidc-eas.rst`` describes managed Apple profiles and the Android
@@ -64,5 +81,8 @@ application; accepting bearer requests alone does not configure a device.
 Validation
 ----------
 
-Run ``php tests/oidc.php`` for request, policy and backend lifecycle checks. The
-fixtures stub mailbox operations and do not require running mail services.
+Run ``php tests/oidc.php`` for request, policy, backend lifecycle and delayed
+provisioning authentication checks. The provisioning fixture uses the entry
+point's Composer autoloader. Fixtures stub mailbox operations and do not require
+running mail services; wipe status and acknowledgements are isolated from the
+real Admin API.

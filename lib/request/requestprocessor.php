@@ -38,8 +38,8 @@ abstract class RequestProcessor {
 		if (!Request::HasAuthenticationInfo()) {
 			throw new AuthenticationRequiredException('Authentication is required');
 		}
-		// Basic already carries its authenticated name; reject before backend work.
-		// Bearer receives its canonical identity inside the backend's OIDC login.
+		// Basic can check the claimed name before backend work. Bearer checks the
+		// verified canonical identity inside OIDC login, before opening the store.
 		if (!Request::IsBearerAuthentication()) {
 			Request::CheckCertificateOwner();
 		}

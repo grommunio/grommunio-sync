@@ -112,6 +112,8 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 */
 	public function Logon($user, $domain, $pass) {
 		$bearer = Request::GetBearerToken();
+		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->Logon(): Trying to authenticate user '%s' using %s..", $user, $bearer !== null ? 'Bearer token' : 'password'));
+
 		if ($bearer !== null) {
 			if (!function_exists('mapi_logon_oidc')) {
 				throw new FatalMisconfigurationException('OIDC requires PHP-MAPI with mapi_logon_oidc');
@@ -139,8 +141,6 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		elseif (Request::GetAuthMode() === 'oidc') {
 			return false;
 		}
-
-		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->Logon(): Trying to authenticate user '%s'..", $user));
 
 		$this->mainUser = strtolower((string) $user);
 		// IBackend->Logon() has no parameter for it, so the impersonated user is taken from the request

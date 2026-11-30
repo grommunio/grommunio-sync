@@ -30,10 +30,6 @@ try {
 	GSync::CheckConfig();
 	Request::Initialize();
 	SLog::Initialize();
-	GSync::CheckAdvancedConfig();
-	if (Request::IsBearerAuthentication()) {
-		RequestProcessor::Authenticate();
-	}
 
 	SLog::Write(LOGLEVEL_DEBUG, "-------- Start");
 	SLog::Write(
@@ -58,14 +54,14 @@ try {
 		);
 	}
 
+	GSync::CheckAdvancedConfig();
+
 	// Process request headers and look for AS headers
 	Request::ProcessHeaders();
 
 	// Stop here if this is an OPTIONS request
 	if (Request::IsMethodOPTIONS()) {
-		if (!RequestProcessor::isUserAuthenticated()) {
-			RequestProcessor::Authenticate();
-		}
+		RequestProcessor::Authenticate();
 
 		throw new NoPostRequestException("Options request", NoPostRequestException::OPTIONS_REQUEST);
 	}
@@ -99,7 +95,7 @@ try {
 	}
 
 	// most commands require an authenticated user
-	if (GSync::CommandNeedsAuthentication(Request::GetCommandCode()) && !RequestProcessor::isUserAuthenticated()) {
+	if (GSync::CommandNeedsAuthentication(Request::GetCommandCode())) {
 		RequestProcessor::Authenticate();
 	}
 
