@@ -2911,6 +2911,10 @@ class MAPIProvider {
 			return;
 		}
 		foreach ($mapping as $asprop => $mapiprop) {
+			// Mappings also hold tags the object has no field for, like the html body
+			if (!property_exists($message, $asprop)) {
+				continue;
+			}
 			// Get long strings via openproperty
 			if (propIsTooLarge($mapiprop, $messageprops)) {
 				$messageprops[$mapiprop] = readMapiPropStream($mapimessage, $mapiprop);
@@ -3978,7 +3982,7 @@ class MAPIProvider {
 	 */
 	private function getRootProps() {
 		if (!isset($this->rootProps)) {
-			$root = mapi_msgstore_openentry($this->store, null);
+			$root = mapi_msgstore_openentry($this->store);
 			$this->rootProps = mapi_getprops($root, [PR_IPM_APPOINTMENT_ENTRYID, PR_IPM_CONTACT_ENTRYID, PR_IPM_DRAFTS_ENTRYID, PR_IPM_JOURNAL_ENTRYID, PR_IPM_NOTE_ENTRYID, PR_IPM_TASK_ENTRYID, PR_ADDITIONAL_REN_ENTRYIDS, PR_ADDITIONAL_REN_ENTRYIDS_EX]);
 		}
 

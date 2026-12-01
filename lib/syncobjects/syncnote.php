@@ -32,6 +32,8 @@ class SyncNote extends SyncObject {
 	public $messageclass;
 	public $subject;
 	public $Color;
+	// PR_ICON_INDEX of a saved note, derived from the color and not transported
+	public $Iconindex;
 
 	public function __construct() {
 		$mapping = [

@@ -126,7 +126,7 @@ class LoopDetection extends InterProcessData {
 		// generate entry if not already there
 		self::GetProcessEntry();
 
-		if ($folderid === false) {
+		if ($folderid === false || $folderid === null) {
 			$folderid = "hierarchy";
 		}
 

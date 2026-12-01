@@ -173,7 +173,7 @@ function listfolders_getlist($adminStore, $session, $user) {
 	}
 
 	$storeProps = mapi_getprops($userStore, [PR_IPM_OUTBOX_ENTRYID, PR_IPM_SENTMAIL_ENTRYID, PR_IPM_WASTEBASKET_ENTRYID]);
-	$root = @mapi_msgstore_openentry($userStore, null);
+	$root = @mapi_msgstore_openentry($userStore);
 	$h_table = @mapi_folder_gethierarchytable($root, CONVENIENT_DEPTH);
 	$subfolders = @mapi_table_queryallrows($h_table, [PR_ENTRYID, PR_DISPLAY_NAME, PR_CONTAINER_CLASS, PR_SOURCE_KEY, PR_PARENT_SOURCE_KEY, PR_FOLDER_TYPE, PR_ATTR_HIDDEN]);
 

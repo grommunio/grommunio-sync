@@ -235,7 +235,11 @@ class ProvisioningManager extends InterProcessData {
 		$ret = file_get_contents(ADMIN_API_WIPE_ENDPOINT . $this->provUser . "?devices=" . self::$devid, false, stream_context_create($opts));
 		SLog::Write(LOGLEVEL_DEBUG, sprintf("ProvisioningManager->SetProvisioningWipeStatus() admin API response: %s", trim(Utils::PrintAsString($ret))));
 
-		return str_contains($http_response_header[0], "201");
+		$headers = function_exists('http_get_last_response_headers') ?
+			(http_get_last_response_headers() ?? []) :
+			($http_response_header ?? []);
+
+		return isset($headers[0]) && str_contains($headers[0], "201");
 	}
 
 	/**

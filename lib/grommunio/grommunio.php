@@ -162,7 +162,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 
 		try {
 			if ($bearer === null) {
-				$this->session = @mapi_logon_zarafa($this->mainUser, $pass, MAPI_SERVER, null, null, 0);
+				$this->session = @mapi_logon_zarafa($this->mainUser, $pass, MAPI_SERVER);
 			}
 
 			if (mapi_last_hresult()) {
@@ -1791,7 +1791,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 */
 	public function GetPublicSyncEnabledFolders() {
 		$store = $this->openMessageStore("SYSTEM");
-		$pubStore = mapi_msgstore_openentry($store, null);
+		$pubStore = mapi_msgstore_openentry($store);
 		$hierarchyTable = mapi_folder_gethierarchytable($pubStore, CONVENIENT_DEPTH);
 
 		$properties = getPropIdsFromStrings($store, ["synctomobile" => "PT_BOOLEAN:PSETID_GROMOX:synctomobile"]);
@@ -2307,7 +2307,8 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	private function adviseStoreToSink($store) {
 		// check if we already advised the store
 		if (!in_array($store, $this->changesSinkStores)) {
-			mapi_msgstore_advise($store, null, fnevNewMail | fnevObjectModified | fnevObjectCreated | fnevObjectMoved | fnevObjectDeleted, $this->changesSink);
+			// an empty entryid advises the whole store
+			mapi_msgstore_advise($store, '', fnevNewMail | fnevObjectModified | fnevObjectCreated | fnevObjectMoved | fnevObjectDeleted, $this->changesSink);
 
 			if (mapi_last_hresult()) {
 				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->adviseStoreToSink(): failed to advised store '%s' with code 0x%08X. Polling will be performed.", $store, mapi_last_hresult()));
@@ -2921,7 +2922,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return mapi_msgstore_openentry($this->store, $searchFolder[0][PR_ENTRYID]);
 		}
 
-		return mapi_folder_createfolder($searchFolderRoot, $folderName, null, 0, FOLDER_SEARCH);
+		return mapi_folder_createfolder($searchFolderRoot, $folderName, '', 0, FOLDER_SEARCH);
 	}
 
 	/**

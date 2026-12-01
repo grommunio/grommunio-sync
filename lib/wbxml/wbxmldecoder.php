@@ -74,7 +74,10 @@ class WBXMLDecoder extends WBXMLDefs {
 
 		$version = $this->getByte();
 		if ($version != self::VERSION) {
-			$this->inputBuffer .= chr($version);
+			// an empty body has no first byte to give back
+			if ($version !== null) {
+				$this->inputBuffer .= chr($version);
+			}
 			$this->isWBXML = false;
 
 			return;
