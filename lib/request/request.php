@@ -161,11 +161,14 @@ class Request {
 				self::$itemId = self::filterEvilInput(self::$base64QueryDecoded[self::COMMANDPARAM_ITEMID], self::HEX_EXTENDED2);
 			}
 
-			if (isset(self::$base64QueryDecoded[self::COMMANDPARAM_OPTIONS]) && (ord(self::$base64QueryDecoded[self::COMMANDPARAM_OPTIONS]) & self::COMMANDPARAM_OPTIONS_SAVEINSENT)) {
+			// the options are one byte of flags, which may be missing
+			$options = (string) (self::$base64QueryDecoded[self::COMMANDPARAM_OPTIONS] ?? '');
+			$optionFlags = $options === '' ? 0 : ord($options[0]);
+			if ($optionFlags & self::COMMANDPARAM_OPTIONS_SAVEINSENT) {
 				self::$saveInSent = true;
 			}
 
-			if (isset(self::$base64QueryDecoded[self::COMMANDPARAM_OPTIONS]) && (ord(self::$base64QueryDecoded[self::COMMANDPARAM_OPTIONS]) & self::COMMANDPARAM_OPTIONS_ACCEPTMULTIPART)) {
+			if ($optionFlags & self::COMMANDPARAM_OPTIONS_ACCEPTMULTIPART) {
 				self::$acceptMultipart = true;
 			}
 		}
@@ -937,8 +940,19 @@ class Request {
 		 *
 		 */
 		$decoded = base64_decode((string) $_SERVER['QUERY_STRING']);
+		// a truncated query string has no bytes at these positions
+		self::$base64QueryDecoded = [];
+		if (!isset($decoded[4])) {
+			return;
+		}
 		$devIdLength = ord($decoded[4]); // device ID length
+		if (!isset($decoded[5 + $devIdLength])) {
+			return;
+		}
 		$polKeyLength = ord($decoded[5 + $devIdLength]); // policy key length
+		if (!isset($decoded[6 + $devIdLength + $polKeyLength])) {
+			return;
+		}
 		$devTypeLength = ord($decoded[6 + $devIdLength + $polKeyLength]); // device type length
 		// unpack the decoded query string values
 		self::$base64QueryDecoded = unpack("CProtVer/CCommand/vLocale/CDevIDLen/H" . ($devIdLength * 2) . "DevID/CPolKeyLen" . ($polKeyLength == 4 ? "/VPolKey" : "") . "/CDevTypeLen/A" . $devTypeLength . "DevType", $decoded);
@@ -946,7 +960,7 @@ class Request {
 		// get the command parameters
 		$pos = 7 + $devIdLength + $polKeyLength + $devTypeLength;
 		$decoded = substr($decoded, $pos);
-		while (strlen($decoded) > 0) {
+		while (strlen($decoded) >= 2) {
 			$paramLength = ord($decoded[1]);
 			$unpackedParam = unpack("CParamTag/CParamLength/A" . $paramLength . "ParamValue", $decoded);
 			self::$base64QueryDecoded[ord($decoded[0])] = $unpackedParam['ParamValue'];

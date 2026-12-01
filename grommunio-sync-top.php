@@ -561,7 +561,7 @@ class GSyncTop {
 	 * Waits for a keystroke and processes the requested command.
 	 */
 	private function readLineProcess() {
-		$ans = explode("^^", (string) `bash -c "read -n 1 -t 1 ANS ; echo \\\$?^^\\\$ANS;"`);
+		$ans = explode("^^", (string) shell_exec('bash -c "read -n 1 -t 1 ANS ; echo \\$?^^\\$ANS;"'));
 
 		if ($ans[0] < 128) {
 			if (isset($ans[1]) && bin2hex(trim($ans[1])) == "7f") {

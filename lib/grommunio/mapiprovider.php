@@ -3978,7 +3978,7 @@ class MAPIProvider {
 	 */
 	private function getRootProps() {
 		if (!isset($this->rootProps)) {
-			$root = mapi_msgstore_openentry($this->store, null);
+			$root = mapi_msgstore_openentry($this->store);
 			$this->rootProps = mapi_getprops($root, [PR_IPM_APPOINTMENT_ENTRYID, PR_IPM_CONTACT_ENTRYID, PR_IPM_DRAFTS_ENTRYID, PR_IPM_JOURNAL_ENTRYID, PR_IPM_NOTE_ENTRYID, PR_IPM_TASK_ENTRYID, PR_ADDITIONAL_REN_ENTRYIDS, PR_ADDITIONAL_REN_ENTRYIDS_EX]);
 		}
 
