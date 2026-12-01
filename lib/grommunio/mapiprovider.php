@@ -2911,6 +2911,10 @@ class MAPIProvider {
 			return;
 		}
 		foreach ($mapping as $asprop => $mapiprop) {
+			// Mappings also hold tags the object has no field for, like the html body
+			if (!property_exists($message, $asprop)) {
+				continue;
+			}
 			// Get long strings via openproperty
 			if (propIsTooLarge($mapiprop, $messageprops)) {
 				$messageprops[$mapiprop] = readMapiPropStream($mapimessage, $mapiprop);
