@@ -1515,18 +1515,10 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			// Mail's "All Mailboxes" sends neither a folder nor DeepTraversal and found nothing)
 			$flags |= SEARCH_RECURSIVE;
 		}
-		mapi_folder_setsearchcriteria($searchFolder, $searchRestriction, $searchFolders, $flags);
+		$this->runSearch($searchFolder, $searchRestriction, $searchFolders, $flags);
 
+		// a table opened during the search only gets all rows a little after the completion notification
 		$table = mapi_folder_getcontentstable($searchFolder);
-		$searchStart = time();
-		// do the search and wait for all the results available
-		while (time() - $searchStart < SEARCH_WAIT) {
-			$searchcriteria = mapi_folder_getsearchcriteria($searchFolder);
-			if (($searchcriteria["searchstate"] & SEARCH_REBUILD) == 0) {
-				break;
-			} // Search is done
-			sleep(1);
-		}
 		mapi_table_sort($table, [
 			PR_IMPORTANCE => TABLE_SORT_DESCEND,
 			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
@@ -1546,6 +1538,46 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 
 		return $items;
+	}
+
+	/**
+	 * Starts the search and waits until the search folder is filled, at most
+	 * SEARCH_WAIT seconds.
+	 *
+	 * @param mapiFolderObject $searchFolder
+	 * @param array            $restriction
+	 * @param array            $folders
+	 * @param int              $flags
+	 */
+	private function runSearch($searchFolder, $restriction, $folders, $flags) {
+		$entryid = mapi_getprops($searchFolder, [PR_ENTRYID])[PR_ENTRYID] ?? false;
+		// subscribe before the search starts, so that its completion can not be missed
+		$sink = @mapi_sink_create();
+		$subscription = ($sink && $entryid) ? @mapi_msgstore_advise($this->store, $entryid, fnevSearchComplete, $sink) : false;
+		mapi_folder_setsearchcriteria($searchFolder, $restriction, $folders, $flags);
+
+		$start = microtime(true);
+		$completed = false;
+		while (!$completed && microtime(true) - $start < SEARCH_WAIT) {
+			$searchcriteria = mapi_folder_getsearchcriteria($searchFolder);
+			if (($searchcriteria["searchstate"] & SEARCH_REBUILD) == 0) {
+				$completed = true;
+
+				break;
+			}
+			// the notification comes before the rebuild flag is cleared,
+			// without a subscription this waits one second
+			$notifications = $sink ? @mapi_sink_timedwait($sink, 1000) : sleep(1);
+			foreach (is_array($notifications) ? $notifications : [] as $notification) {
+				if ($notification['eventtype'] == fnevSearchComplete && ($notification['entryid'] ?? false) === $entryid) {
+					$completed = true;
+				}
+			}
+		}
+		if ($subscription !== false) {
+			@mapi_msgstore_unadvise($this->store, $subscription);
+		}
+		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->runSearch(): search %s after %.3f s", $completed ? "completed" : "timed out", microtime(true) - $start));
 	}
 
 	/**
