@@ -324,10 +324,12 @@ class ItemOperations extends RequestProcessor {
 		self::$encoder->startTag(SYNC_ITEMOPERATIONS_RESPONSE);
 
 		foreach ($itemoperations as $operation) {
+			// nothing of the previous operation may end up in this response
+			$status = SYNC_ITEMOPERATIONSSTATUS_SUCCESS;
+			$data = null;
+
 			// fetch response
 			if ($operation['operation'] == SYNC_ITEMOPERATIONS_FETCH) {
-				$status = SYNC_ITEMOPERATIONSSTATUS_SUCCESS;
-
 				// retrieve the data
 				// Fetch throws Sync status codes, - GetAttachmentData ItemOperations codes
 				if (isset($operation['filereference'])) {
@@ -435,7 +437,6 @@ class ItemOperations extends RequestProcessor {
 			}
 			// move conversation operation
 			else {
-				$status = SYNC_ITEMOPERATIONSSTATUS_SUCCESS;
 				if (empty($operation['conversationid']) || empty($operation['dstfldid'])) {
 					$status = SYNC_ITEMOPERATIONSSTATUS_PROTERROR;
 				}
