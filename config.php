@@ -300,8 +300,8 @@ define('REDIS_AUTH', '');
 // Time in seconds for the server search. Setting it too high might result in timeout.
 // Setting it too low might not return all results. Default is 10.
 define('SEARCH_WAIT', 10);
-// The maximum number of results to send to the client. Setting it too high
-// might result in timeout. Default is 10.
+// The number of results a Find request without a Range returns. A Search
+// returns up to 100 results. Default is 10.
 define('SEARCH_MAXRESULTS', 10);
 
 /*

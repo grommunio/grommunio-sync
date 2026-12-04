@@ -43,6 +43,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public const FREEBUSYENUMBLOCKS = 50;
 	public const MAXFREEBUSYSLOTS = 32767; // max length of 32k for the MergedFreeBusy element is allowed
 	public const HALFHOURSECONDS = 1800;
+	public const MAXSEARCHRESULTS = 100; // the most results of a Search
 
 	/**
 	 * Constructor of the grommunio Backend.
@@ -1491,10 +1492,12 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 		else {
 			SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->GetMailboxSearchResults(): Do SEARCH"));
+			$searchRange = self::parseSearchRange($cpo->GetSearchRange());
+			if ($searchRange === false) {
+				throw new StatusException(sprintf("Grommunio->GetMailboxSearchResults(): invalid range '%s'", $cpo->GetSearchRange()), SYNC_SEARCHSTATUS_STORE_REQINVALID);
+			}
 			$searchRestriction = $this->getSearchRestriction($cpo);
-			$searchRange = explode('-', (string) $cpo->GetSearchRange());
 			$searchFolderId = $cpo->GetSearchFolderid();
-			$range = $cpo->GetSearchRange();
 
 			// if subfolders are required, do a recursive search
 			if ($cpo->GetSearchDeepTraversal()) {
@@ -1524,6 +1527,12 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
 		]);
 
+		if (!$cpo->GetFindSearchId()) {
+			$rows = mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], 0, self::MAXSEARCHRESULTS);
+
+			return $this->getSearchResultPage($rows, mapi_table_getrowcount($table) > self::MAXSEARCHRESULTS, $searchRange);
+		}
+
 		// if the search range is set limit the result to it, otherwise return all found messages
 		$rows = (is_array($searchRange) && isset($searchRange[0], $searchRange[1])) ?
 			mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], $searchRange[0], $searchRange[1] - $searchRange[0] + 1) :
@@ -1535,6 +1544,61 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			$items[$i]['class'] = 'Email';
 			$items[$i]['longid'] = bin2hex((string) $rows[$i][PR_ENTRYID]);
 			$items[$i]['serverid'] = bin2hex((string) $rows[$i][PR_SOURCE_KEY]);
+		}
+
+		return $items;
+	}
+
+	/**
+	 * Parses the Range of a Search request.
+	 *
+	 * @param mixed $range
+	 *
+	 * @return null|array|bool start and end index, null without a Range, false if it is invalid
+	 */
+	private static function parseSearchRange($range) {
+		if ($range === null || $range === false) {
+			return null;
+		}
+		if (!preg_match('/^(\d+)-(\d+)$/', (string) $range, $m) || (int) $m[1] > (int) $m[2]) {
+			return false;
+		}
+
+		return [(int) $m[1], (int) $m[2]];
+	}
+
+	/**
+	 * Returns the requested part of the search results.
+	 * Without a Range, all results are returned without Range and Total.
+	 * The Range is limited to the results, and when it reaches the end of
+	 * the MAXSEARCHRESULTS retrievable results while more messages matched,
+	 * the store status is SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE. Range and
+	 * Total are only set when results are returned.
+	 *
+	 * @param array      $rows  the first matches, at most MAXSEARCHRESULTS
+	 * @param bool       $more  if more messages matched
+	 * @param null|array $range start and end index
+	 *
+	 * @return array
+	 */
+	private function getSearchResultPage($rows, $more, $range) {
+		$items = [];
+		$page = $rows;
+		if ($range !== null) {
+			[$start, $end] = $range;
+			if ($more && $end >= self::MAXSEARCHRESULTS - 1) {
+				$items['storestatus'] = SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE;
+			}
+			$page = array_slice($rows, $start, $end - $start + 1);
+			if (!empty($page)) {
+				$items['range'] = sprintf("%d-%d", $start, $start + count($page) - 1);
+				$items['searchtotal'] = count($rows);
+			}
+		}
+		foreach ($page as $i => $row) {
+			$items[$i]['class'] = 'Email';
+			$items[$i]['longid'] = bin2hex((string) $row[PR_ENTRYID]);
+			$items[$i]['serverid'] = bin2hex((string) $row[PR_SOURCE_KEY]);
 		}
 
 		return $items;

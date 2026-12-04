@@ -342,6 +342,10 @@ class Search extends RequestProcessor {
 					$backendFolderId = self::$deviceManager->GetBackendIdForFolderId($cpo->GetSearchFolderid());
 					$cpo->SetSearchFolderid($backendFolderId);
 					$rows = $searchprovider->GetMailboxSearchResults($cpo);
+					if (isset($rows['storestatus'])) {
+						$storestatus = $rows['storestatus'];
+						unset($rows['storestatus']);
+					}
 				}
 			}
 			catch (StatusException $stex) {
@@ -377,6 +381,10 @@ class Search extends RequestProcessor {
 				$searchrange = $rows['range'];
 				unset($rows['range']);
 			}
+			elseif ($searchname == ISearchProvider::SEARCH_MAILBOX) {
+				// no Range without results
+				unset($searchrange);
+			}
 			if (isset($rows['searchtotal'])) {
 				$searchtotal = $rows['searchtotal'];
 				unset($rows['searchtotal']);
@@ -395,6 +403,10 @@ class Search extends RequestProcessor {
 				}
 			}
 			elseif ($searchname == ISearchProvider::SEARCH_MAILBOX) {
+				// an empty Result when no message is in the range
+				if (empty($rows) && ($storestatus == SYNC_SEARCHSTATUS_STORE_SUCCESS || $storestatus == SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE)) {
+					self::$encoder->startTag(SYNC_SEARCH_RESULT, false, true);
+				}
 				foreach ($rows as $u) {
 					// the search provider does not return the folder of a message, so the searched folder id is sent if known
 					self::$encoder->startTag(SYNC_SEARCH_RESULT);
