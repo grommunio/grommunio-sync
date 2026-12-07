@@ -97,7 +97,7 @@ https://grommunio.com/ for details. A community forum is at
 `<https://community.grommunio.com/>`_.
 
 For direct contact and supplying information about a security-related
-responsible disclosure, contact `dev@grommunio.com <dev@grommunio.com>`_.
+responsible disclosure, contact `security@grommunio.com <mailto:security@grommunio.com>`_.
 
 Contributing
 ============
