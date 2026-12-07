@@ -408,6 +408,15 @@ class Search extends RequestProcessor {
 					self::$encoder->startTag(SYNC_SEARCH_RESULT, false, true);
 				}
 				foreach ($rows as $u) {
+					// the result might have been deleted or moved since the search
+					try {
+						$message = self::$backend->Fetch(false, $u['longid'], $cpo);
+					}
+					catch (StatusException) {
+						SLog::Write(LOGLEVEL_DEBUG, sprintf("Search(): ignoring result '%s' which could not be fetched", $u['longid']));
+
+						continue;
+					}
 					// the search provider does not return the folder of a message, so the searched folder id is sent if known
 					self::$encoder->startTag(SYNC_SEARCH_RESULT);
 					self::$encoder->startTag(SYNC_FOLDERTYPE);
@@ -423,7 +432,6 @@ class Search extends RequestProcessor {
 					}
 
 					self::$encoder->startTag(SYNC_SEARCH_PROPERTIES);
-					$message = self::$backend->Fetch(false, $u['longid'], $cpo);
 					$message->Encode(self::$encoder);
 
 					self::$encoder->endTag(); // result
