@@ -44,6 +44,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public const MAXFREEBUSYSLOTS = 32767; // max length of 32k for the MergedFreeBusy element is allowed
 	public const HALFHOURSECONDS = 1800;
 	public const MAXSEARCHRESULTS = 100; // the most results of a Search
+	public const SEARCHRESULTSLIFETIME = 86400;
 
 	/**
 	 * Constructor of the grommunio Backend.
@@ -1474,7 +1475,6 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public function GetMailboxSearchResults($cpo) {
 		$items = [];
 		$flags = 0;
-		$searchFolder = $this->getSearchFolder();
 		$searchFolders = [];
 
 		if ($cpo->GetFindSearchId()) {
@@ -1518,20 +1518,14 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			// Mail's "All Mailboxes" sends neither a folder nor DeepTraversal and found nothing)
 			$flags |= SEARCH_RECURSIVE;
 		}
-		$this->runSearch($searchFolder, $searchRestriction, $searchFolders, $flags);
-
-		// a table opened during the search only gets all rows a little after the completion notification
-		$table = mapi_folder_getcontentstable($searchFolder);
-		mapi_table_sort($table, [
-			PR_IMPORTANCE => TABLE_SORT_DESCEND,
-			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
-		]);
-
 		if (!$cpo->GetFindSearchId()) {
-			$rows = mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], 0, self::MAXSEARCHRESULTS);
+			[$matches, $more] = $this->getSearchMatches($cpo, $searchRestriction, $searchFolders, $flags, $searchRange);
 
-			return $this->getSearchResultPage($rows, mapi_table_getrowcount($table) > self::MAXSEARCHRESULTS, $searchRange);
+			return $this->getSearchResultPage($matches, $more, $searchRange);
 		}
+		// the table of the search folder is only usable while the folder is open
+		$searchFolder = $this->getSearchFolder();
+		$table = $this->runSearch($searchFolder, $searchRestriction, $searchFolders, $flags);
 
 		// if the search range is set limit the result to it, otherwise return all found messages
 		$rows = (is_array($searchRange) && isset($searchRange[0], $searchRange[1])) ?
@@ -1568,6 +1562,78 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	}
 
 	/**
+	 * Returns the entry ids and source keys of the first MAXSEARCHRESULTS
+	 * matches of a Search, and if more messages matched. The
+	 * matches of the last Search of a device are kept, and a Search with the
+	 * same criteria gets them again, without searching, unless it asks to
+	 * rebuild the results. So new messages only show up after a rebuild.
+	 * Kept matches in the requested range whose message is gone are
+	 * removed, and the following matches move up.
+	 *
+	 * @param ContentParameters $cpo
+	 * @param array             $restriction
+	 * @param array             $folders
+	 * @param int               $flags
+	 * @param null|array        $range       start and end index
+	 *
+	 * @return array
+	 */
+	private function getSearchMatches($cpo, $restriction, $folders, $flags, $range) {
+		$key = sprintf("grommunio-sync:searchresults:%s:%s", Request::GetDeviceID(), Request::GetAuthUserString());
+		$criteria = md5(serialize([$restriction, $folders, $flags]));
+		$cached = $cpo->GetSearchRebuildResults() ? null : $this->getData($key);
+		if (is_array($cached) && ($cached['criteria'] ?? null) === $criteria && is_array($cached['matches'] ?? null)) {
+			$matches = $cached['matches'];
+			[$start, $end] = $range ?? [0, self::MAXSEARCHRESULTS - 1];
+			$gone = 0;
+			for ($i = $start; $i <= $end && $i < count($matches);) {
+				if ($this->messageExists($matches[$i][0])) {
+					++$i;
+
+					continue;
+				}
+				array_splice($matches, $i, 1);
+				++$gone;
+			}
+			if ($gone > 0) {
+				$cached['matches'] = $matches;
+				$this->setData($cached, $key, self::SEARCHRESULTSLIFETIME);
+			}
+			SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->getSearchMatches(): %d matches from the search list of the last request, %d of them gone", count($matches) + $gone, $gone));
+
+			return [$matches, !empty($cached['more'])];
+		}
+
+		// the table of the search folder is only usable while the folder is open
+		$searchFolder = $this->getSearchFolder();
+		$table = $this->runSearch($searchFolder, $restriction, $folders, $flags);
+		$matches = [];
+		foreach (mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], 0, self::MAXSEARCHRESULTS) as $row) {
+			$matches[] = [bin2hex((string) $row[PR_ENTRYID]), bin2hex((string) $row[PR_SOURCE_KEY])];
+		}
+		$more = mapi_table_getrowcount($table) > self::MAXSEARCHRESULTS;
+		$this->setData(['criteria' => $criteria, 'matches' => $matches, 'more' => $more], $key, self::SEARCHRESULTSLIFETIME);
+
+		return [$matches, $more];
+	}
+
+	/**
+	 * Checks if a message still exists.
+	 *
+	 * @param string $entryid hex entry id
+	 *
+	 * @return bool
+	 */
+	private function messageExists($entryid) {
+		try {
+			return (bool) @mapi_msgstore_openentry($this->store, hex2bin($entryid));
+		}
+		catch (MAPIException) {
+			return false;
+		}
+	}
+
+	/**
 	 * Returns the requested part of the search results.
 	 * Without a Range, all results are returned without Range and Total.
 	 * The Range is limited to the results, and when it reaches the end of
@@ -1575,43 +1641,45 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * the store status is SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE. Range and
 	 * Total are only set when results are returned.
 	 *
-	 * @param array      $rows  the first matches, at most MAXSEARCHRESULTS
-	 * @param bool       $more  if more messages matched
-	 * @param null|array $range start and end index
+	 * @param array      $matches entry id and source key of the first matches
+	 * @param bool       $more    if more messages matched
+	 * @param null|array $range   start and end index
 	 *
 	 * @return array
 	 */
-	private function getSearchResultPage($rows, $more, $range) {
+	private function getSearchResultPage($matches, $more, $range) {
 		$items = [];
-		$page = $rows;
+		$page = $matches;
 		if ($range !== null) {
 			[$start, $end] = $range;
 			if ($more && $end >= self::MAXSEARCHRESULTS - 1) {
 				$items['storestatus'] = SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE;
 			}
-			$page = array_slice($rows, $start, $end - $start + 1);
+			$page = array_slice($matches, $start, $end - $start + 1);
 			if (!empty($page)) {
 				$items['range'] = sprintf("%d-%d", $start, $start + count($page) - 1);
-				$items['searchtotal'] = count($rows);
+				$items['searchtotal'] = count($matches);
 			}
 		}
-		foreach ($page as $i => $row) {
+		foreach ($page as $i => [$entryid, $sourcekey]) {
 			$items[$i]['class'] = 'Email';
-			$items[$i]['longid'] = bin2hex((string) $row[PR_ENTRYID]);
-			$items[$i]['serverid'] = bin2hex((string) $row[PR_SOURCE_KEY]);
+			$items[$i]['longid'] = $entryid;
+			$items[$i]['serverid'] = $sourcekey;
 		}
 
 		return $items;
 	}
 
 	/**
-	 * Starts the search and waits until the search folder is filled, at most
-	 * SEARCH_WAIT seconds.
+	 * Starts the search, waits until the search folder is filled, at most
+	 * SEARCH_WAIT seconds, and returns its sorted contents table.
 	 *
 	 * @param mapiFolderObject $searchFolder
 	 * @param array            $restriction
 	 * @param array            $folders
 	 * @param int              $flags
+	 *
+	 * @return mapiTableObject
 	 */
 	private function runSearch($searchFolder, $restriction, $folders, $flags) {
 		$entryid = mapi_getprops($searchFolder, [PR_ENTRYID])[PR_ENTRYID] ?? false;
@@ -1642,6 +1710,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			@mapi_msgstore_unadvise($this->store, $subscription);
 		}
 		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->runSearch(): search %s after %.3f s", $completed ? "completed" : "timed out", microtime(true) - $start));
+
+		// a table opened during the search only gets all rows a little after the completion notification
+		$table = mapi_folder_getcontentstable($searchFolder);
+		mapi_table_sort($table, [
+			PR_IMPORTANCE => TABLE_SORT_DESCEND,
+			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
+		]);
+
+		return $table;
 	}
 
 	/**
