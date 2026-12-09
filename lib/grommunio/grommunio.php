@@ -1714,7 +1714,6 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		// a table opened during the search only gets all rows a little after the completion notification
 		$table = mapi_folder_getcontentstable($searchFolder);
 		mapi_table_sort($table, [
-			PR_IMPORTANCE => TABLE_SORT_DESCEND,
 			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
 		]);
 
