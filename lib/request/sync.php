@@ -78,6 +78,7 @@ class Sync extends RequestProcessor {
 
 					// read class, synckey and folderid without SyncParameters Object for now
 					$class = $synckey = $folderid = false;
+					$performaction = false;
 
 					// if there are already collections in SyncCollections, this is min. the second folder
 					if ($sc->HasCollections()) {
@@ -647,7 +648,7 @@ class Sync extends RequestProcessor {
 					}
 
 					// AS14 does not send GetChanges anymore. We should do it if there were no incoming changes
-					if (!isset($performaction) && !$sc->GetParameter($spa, "getchanges") && $spa->HasSyncKey()) {
+					if (!$performaction && $sc->GetParameter($spa, "getchanges") === null && $spa->HasSyncKey()) {
 						$sc->AddParameter($spa, "getchanges", true);
 					}
 				} // END FOLDER
