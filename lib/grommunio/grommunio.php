@@ -1511,6 +1511,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		else {
 			$tmp = mapi_getprops($this->store, [PR_ENTRYID, PR_DISPLAY_NAME, PR_IPM_SUBTREE_ENTRYID]);
 			$searchFolders[] = $tmp[PR_IPM_SUBTREE_ENTRYID];
+			// the subtree's root holds folders, not messages: a search without a folder has to be recursive (iOS
+			// Mail's "All Mailboxes" sends neither a folder nor DeepTraversal and found nothing)
+			$flags |= SEARCH_RECURSIVE;
 		}
 		mapi_folder_setsearchcriteria($searchFolder, $searchRestriction, $searchFolders, $flags);
 
