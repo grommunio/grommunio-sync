@@ -717,6 +717,19 @@ class DeviceManager extends InterProcessData {
 		return $this->hierarchySyncRequired;
 	}
 
+	/**
+	 * Indicates if the hierarchy state of the device is available, so a folder
+	 * id which is not in the hierarchy cache is unknown to the device as well.
+	 *
+	 * @return bool
+	 */
+	public function IsHierarchyStateAvailable() {
+		$this->loadDeviceData();
+		$huuid = $this->device->GetFolderUUID(false);
+
+		return $huuid !== false && $this->statemachine->GetStateHash(self::$devid, IStateMachine::FOLDERDATA, $huuid) != "0";
+	}
+
 	private function getAdditionalFoldersHash() {
 		return md5(serialize($this->device->GetAdditionalFolders() + array_values(SharedFolders::GetSharedFolders())));
 	}
