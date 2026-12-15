@@ -469,6 +469,23 @@ class MAPIUtils {
 	}
 
 	/**
+	 * Converts PR_HTML from the code page of its item to UTF-8.
+	 * HTML that gromox generates, e.g. from RTF, is UTF-8 in any case.
+	 *
+	 * @param int    $cpid
+	 * @param string $html
+	 *
+	 * @return string
+	 */
+	public static function ConvertHtmlToUtf8($cpid, $html) {
+		if ($cpid == INTERNET_CPID_UTF8 || (preg_match('/[\x80-\xFF]/', $html) && preg_match('//u', $html))) {
+			return $html;
+		}
+
+		return Utils::ConvertCodepageStringToUtf8($cpid, $html);
+	}
+
+	/**
 	 * Returns the error code for a given property.
 	 * Helper for MAPIUtils::GetNativeBodyType() function but also used in other places.
 	 *

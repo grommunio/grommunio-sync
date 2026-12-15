@@ -3324,15 +3324,21 @@ class MAPIProvider {
 		if (Request::GetProtocolVersion() >= 12.0) {
 			$message->asbody = new SyncBaseBody();
 			$message->asbody->type = $bpReturnType;
-			if (isset($message->internetcpid) && $bpReturnType == SYNC_BODYPREFERENCE_HTML) {
+			$cpid = null;
+			if ($bpReturnType == SYNC_BODYPREFERENCE_HTML) {
+				$cpid = $message instanceof SyncMail ? $message->internetcpid : (mapi_getprops($mapimessage, [PR_INTERNET_CPID])[PR_INTERNET_CPID] ?? null);
+			}
+			if (isset($cpid)) {
 				// if PR_HTML is UTF-8 we can stream it directly, else we have to convert to UTF-8 & wrap it
-				if ($message->internetcpid == INTERNET_CPID_UTF8) {
+				if ($cpid == INTERNET_CPID_UTF8) {
 					$message->asbody->data = MAPIStreamWrapper::Open($stream, $truncateHtmlSafe);
 				}
 				else {
 					$body = $this->mapiReadStream($stream, $streamsize);
-					$message->asbody->data = StringStreamWrapper::Open(Utils::ConvertCodepageStringToUtf8($message->internetcpid, $body), $truncateHtmlSafe);
-					$message->internetcpid = INTERNET_CPID_UTF8;
+					$message->asbody->data = StringStreamWrapper::Open(MAPIUtils::ConvertHtmlToUtf8($cpid, $body), $truncateHtmlSafe);
+					if ($message instanceof SyncMail) {
+						$message->internetcpid = INTERNET_CPID_UTF8;
+					}
 				}
 			}
 			else {
