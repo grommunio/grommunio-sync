@@ -46,6 +46,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public const MAXSEARCHRESULTS = 100; // the most results of a Search
 	public const SEARCHRESULTSLIFETIME = 86400;
 	public const MAXFINDLIST = 1000; // the most Find matches kept for further pages
+	public const SEARCHFOLDERMAXAGE = 3600; // a search folder unchanged for longer is left from a broken request
 
 	/**
 	 * Constructor of the grommunio Backend.
@@ -1537,13 +1538,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		[$matches, $total] = $this->getMatches("find", $searchRestriction, $searchFolders, $flags, [$start, $end], self::MAXFINDLIST, false, $cpo->GetFindSearchId());
 		if ($end >= self::MAXFINDLIST && $total > self::MAXFINDLIST) {
 			// beyond the kept matches
-			$searchFolder = $this->getSearchFolder();
-			$table = $this->runSearch($searchFolder, $searchRestriction, $searchFolders, $flags);
+			[$page, $total] = $this->searchMatches($searchRestriction, $searchFolders, $flags, $start, $end - $start + 1);
 			$matches = [];
-			foreach (mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], $start, $end - $start + 1) as $row) {
-				$matches[$start + count($matches)] = [bin2hex((string) $row[PR_ENTRYID]), bin2hex((string) $row[PR_SOURCE_KEY])];
+			foreach ($page as $i => $match) {
+				$matches[$start + $i] = $match;
 			}
-			$total = mapi_table_getrowcount($table);
 		}
 
 		$items['searchtotal'] = $total;
@@ -1625,14 +1624,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return [$matches, $kept['total']];
 		}
 
-		// the table of the search folder is only usable while the folder is open
-		$searchFolder = $this->getSearchFolder();
-		$table = $this->runSearch($searchFolder, $restriction, $folders, $flags);
-		$matches = [];
-		foreach (mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], 0, $limit) as $row) {
-			$matches[] = [bin2hex((string) $row[PR_ENTRYID]), bin2hex((string) $row[PR_SOURCE_KEY])];
-		}
-		$total = mapi_table_getrowcount($table);
+		[$matches, $total] = $this->searchMatches($restriction, $folders, $flags, 0, $limit);
 		$this->setData(['criteria' => $criteria, 'searchid' => $searchid, 'matches' => $matches, 'total' => $total], $key, self::SEARCHRESULTSLIFETIME);
 
 		return [$matches, $total];
@@ -1692,6 +1684,34 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	}
 
 	/**
+	 * Searches in a search folder of this process and returns the entry ids
+	 * and source keys of $count matches from $offset on, and the number of
+	 * all matches. The search folder is removed again right away, since the
+	 * matches are kept elsewhere and no other request may use the folder.
+	 *
+	 * @param array $restriction
+	 * @param array $folders
+	 * @param int   $flags
+	 * @param int   $offset
+	 * @param int   $count
+	 *
+	 * @return array
+	 */
+	private function searchMatches($restriction, $folders, $flags, $offset, $count) {
+		$searchFolder = $this->getSearchFolder();
+		$table = $this->runSearch($searchFolder, $restriction, $folders, $flags);
+		$matches = [];
+		foreach (mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], $offset, $count) as $row) {
+			$matches[] = [bin2hex((string) $row[PR_ENTRYID]), bin2hex((string) $row[PR_SOURCE_KEY])];
+		}
+		$total = mapi_table_getrowcount($table);
+		unset($table, $searchFolder);
+		$this->TerminateSearch(@getmypid());
+
+		return [$matches, $total];
+	}
+
+	/**
 	 * Starts the search, waits until the search folder is filled, at most
 	 * SEARCH_WAIT seconds, and returns its sorted contents table.
 	 *
@@ -1742,7 +1762,10 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	}
 
 	/**
-	 * Terminates a search for a given PID.
+	 * Terminates a search for a given PID. Search folders left over from
+	 * broken requests are removed with it, but only those unchanged for
+	 * SEARCHFOLDERMAXAGE, since the others might belong to running requests,
+	 * of any device of the store.
 	 *
 	 * @param int $pid
 	 *
@@ -1775,8 +1798,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return false;
 		}
 
-		// do first folder deletion with the requested PID
-		return $this->terminateSearchDeleteFolders($finderfolder, $pid, 0);
+		$this->terminateSearchDeleteFolders($finderfolder, $pid, 0);
+
+		return $this->terminateSearchDeleteFolders($finderfolder, "", time() - self::SEARCHFOLDERMAXAGE);
 	}
 
 	/**
@@ -1789,10 +1813,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	private function terminateSearchDeleteFolders($finderfolder, $pid, $since) {
 		$hierarchytable = mapi_folder_gethierarchytable($finderfolder);
 
+		// the folder of a PID by its full name, so that it does not match the PIDs starting with it
 		$restriction = [
 			RES_CONTENT,
 			[
-				FUZZYLEVEL => FL_PREFIX,
+				FUZZYLEVEL => $pid === "" ? FL_PREFIX : FL_FULLSTRING,
 				ULPROPTAG => PR_DISPLAY_NAME,
 				VALUE => [PR_DISPLAY_NAME => "grommunio-sync Search Folder " . $pid],
 			],
@@ -1819,19 +1844,8 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return false;
 		}
 
-		$folders = mapi_table_queryallrows($hierarchytable, [PR_ENTRYID, PR_DISPLAY_NAME, PR_LAST_MODIFICATION_TIME]);
-
-		$last = 0;
-		foreach ($folders as $folder) {
-			if ($folder[PR_LAST_MODIFICATION_TIME] && $last < $folder[PR_LAST_MODIFICATION_TIME]) {
-				$last = $folder[PR_LAST_MODIFICATION_TIME];
-			}
+		foreach (mapi_table_queryallrows($hierarchytable, [PR_ENTRYID]) as $folder) {
 			mapi_folder_deletefolder($finderfolder, $folder[PR_ENTRYID]);
-		}
-
-		// call recursivly once to delete older search folders than the one we had an PID to search for
-		if ($pid !== "" && $last > 0) {
-			$this->terminateSearchDeleteFolders($finderfolder, "", $last);
 		}
 
 		return true;
@@ -3111,7 +3125,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$restriction = [
 			RES_CONTENT,
 			[
-				FUZZYLEVEL => FL_PREFIX,
+				FUZZYLEVEL => FL_FULLSTRING,
 				ULPROPTAG => PR_DISPLAY_NAME,
 				VALUE => [PR_DISPLAY_NAME => $folderName],
 			],
