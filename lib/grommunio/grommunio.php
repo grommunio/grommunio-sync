@@ -46,6 +46,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public const MAXSEARCHRESULTS = 100; // the most results of a Search
 	public const SEARCHRESULTSLIFETIME = 86400;
 	public const MAXFINDLIST = 1000; // the most Find matches kept for further pages
+	public const MAXFINDSEARCHES = 30; // the Finds of a device whose matches are kept
 	public const SEARCHFOLDERMAXAGE = 3600; // a search folder unchanged for longer is left from a broken request
 
 	/**
@@ -1580,10 +1581,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * matches of the last Search of a device are kept, and a Search with the
 	 * same criteria gets them again, without searching, unless it asks to
 	 * rebuild the results. So new messages only show up after a rebuild.
-	 * The matches of the last Find are kept separately, for further pages
-	 * of the same Find, which have the same SearchId or start after the
-	 * first result. Kept matches in the requested range whose message is
-	 * gone are removed, and the following matches move up.
+	 * The matches of the last MAXFINDSEARCHES Finds are kept separately, by
+	 * their SearchId, for further pages of the same Find. A further page
+	 * with another SearchId gets the latest Find with the same criteria.
+	 * Kept matches in the requested range whose message is gone are
+	 * removed, and the following matches move up.
 	 *
 	 * @param string      $kind        "search" or "find"
 	 * @param array       $restriction
@@ -1597,12 +1599,22 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * @return array
 	 */
 	private function getMatches($kind, $restriction, $folders, $flags, $range, $limit, $rebuild, $searchid) {
-		$key = sprintf("grommunio-sync:%sresults:%s:%s", $kind, Request::GetDeviceID(), Request::GetAuthUserString());
+		$key = $this->getMatchesKey($kind, $searchid);
 		$criteria = md5(serialize([$restriction, $folders, $flags]));
 		[$start, $end] = $range ?? [0, $limit - 1];
 		$kept = $rebuild ? null : $this->getData($key);
-		if (is_array($kept) && ($kept['criteria'] ?? null) === $criteria && is_array($kept['matches'] ?? null) && is_int($kept['total'] ?? null) &&
-				($searchid === null || ($kept['searchid'] ?? null) === $searchid || $start > 0)) {
+		$usable = fn ($kept) => is_array($kept) && ($kept['criteria'] ?? null) === $criteria && is_array($kept['matches'] ?? null) && is_int($kept['total'] ?? null);
+		if ($kind === "find" && !$usable($kept) && $start > 0) {
+			foreach ($this->getData($this->getFindSearchesKey()) ?? [] as $find) {
+				if (($find['criteria'] ?? null) === $criteria) {
+					$key = $this->getMatchesKey($kind, $find['searchid']);
+					$kept = $this->getData($key);
+
+					break;
+				}
+			}
+		}
+		if ($usable($kept)) {
 			$matches = $kept['matches'];
 			$gone = 0;
 			for ($i = $start; $i <= $end && $i < count($matches);) {
@@ -1625,9 +1637,59 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 
 		[$matches, $total] = $this->searchMatches($restriction, $folders, $flags, 0, $limit);
-		$this->setData(['criteria' => $criteria, 'searchid' => $searchid, 'matches' => $matches, 'total' => $total], $key, self::SEARCHRESULTSLIFETIME);
+		$this->setData(['criteria' => $criteria, 'matches' => $matches, 'total' => $total], $key, self::SEARCHRESULTSLIFETIME);
+		if ($kind === "find") {
+			$this->addFindSearch($searchid, $criteria);
+		}
 
 		return [$matches, $total];
+	}
+
+	/**
+	 * Puts a Find first in the list of the kept Finds of this device, and
+	 * removes the matches of the Finds beyond MAXFINDSEARCHES.
+	 *
+	 * @param null|string $searchid
+	 * @param string      $criteria
+	 */
+	private function addFindSearch($searchid, $criteria) {
+		$finds = [['searchid' => $searchid, 'criteria' => $criteria]];
+		foreach ($this->getData($this->getFindSearchesKey()) ?? [] as $find) {
+			if (($find['searchid'] ?? null) === $searchid) {
+				continue;
+			}
+			if (count($finds) < self::MAXFINDSEARCHES) {
+				$finds[] = $find;
+			}
+			elseif ($this->getRedis()) {
+				$this->getRedis()->delKey($this->getMatchesKey("find", $find['searchid'] ?? null));
+			}
+		}
+		$this->setData($finds, $this->getFindSearchesKey(), self::SEARCHRESULTSLIFETIME);
+	}
+
+	/**
+	 * Returns the key of the kept matches of the Search or of a Find of this
+	 * device.
+	 *
+	 * @param string      $kind     "search" or "find"
+	 * @param null|string $searchid the SearchId of a Find
+	 *
+	 * @return string
+	 */
+	private function getMatchesKey($kind, $searchid = null) {
+		$key = sprintf("grommunio-sync:%sresults:%s:%s", $kind, Request::GetDeviceID(), Request::GetAuthUserString());
+
+		return $kind === "find" ? $key . ":" . $searchid : $key;
+	}
+
+	/**
+	 * Returns the key of the list of the kept Finds of this device.
+	 *
+	 * @return string
+	 */
+	private function getFindSearchesKey() {
+		return sprintf("grommunio-sync:findsearches:%s:%s", Request::GetDeviceID(), Request::GetAuthUserString());
 	}
 
 	/**
