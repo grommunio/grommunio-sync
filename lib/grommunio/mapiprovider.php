@@ -1416,6 +1416,8 @@ class MAPIProvider {
 
 			if ($hasBody && isset($message->asbody->type) && $message->asbody->type == SYNC_BODYPREFERENCE_HTML && isset($message->asbody->data)) {
 				$props[$emailprops["html"]] = stream_get_contents($message->asbody->data);
+				// the device sends UTF-8
+				$props[$emailmap["internetcpid"]] = INTERNET_CPID_UTF8;
 			}
 			elseif ($hasBody && isset($message->asbody->type) && $message->asbody->type == SYNC_BODYPREFERENCE_PLAIN && isset($message->asbody->data)) {
 				$props[$emailprops["body"]] = stream_get_contents($message->asbody->data);
@@ -3589,6 +3591,8 @@ class MAPIProvider {
 
 				case SYNC_BODYPREFERENCE_HTML:
 					$props[$appointmentprops["html"]] = stream_get_contents($asbody->data);
+					// the device sends UTF-8
+					$props[PR_INTERNET_CPID] = INTERNET_CPID_UTF8;
 					break;
 
 				case SYNC_BODYPREFERENCE_MIME:
