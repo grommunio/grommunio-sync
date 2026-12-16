@@ -1608,12 +1608,14 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		if ($since > 0) {
 			$restriction = [
 				RES_AND,
-				$restriction,
-				[RES_PROPERTY,
-					[
-						RELOP => RELOP_LE,
-						ULPROPTAG => PR_LAST_MODIFICATION_TIME,
-						VALUE => [PR_LAST_MODIFICATION_TIME => $since],
+				[
+					$restriction,
+					[RES_PROPERTY,
+						[
+							RELOP => RELOP_LE,
+							ULPROPTAG => PR_LAST_MODIFICATION_TIME,
+							VALUE => [PR_LAST_MODIFICATION_TIME => $since],
+						],
 					],
 				],
 			];
