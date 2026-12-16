@@ -3093,6 +3093,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				$html = isset($sm->asbody->type) && $sm->asbody->type == SYNC_BODYPREFERENCE_HTML;
 				$body = stream_get_contents($sm->asbody->data);
 				$itembody = readMapiPropStream($item, $html ? PR_HTML : PR_BODY);
+				if ($html) {
+					$itembody = MAPIUtils::ConvertHtmlToUtf8(mapi_getprops($item, [PR_INTERNET_CPID])[PR_INTERNET_CPID] ?? INTERNET_CPID_UTF8, $itembody);
+				}
 				$mr->setMeetingTimeInfo($body . ($html ? "<br><br>" : "\r\n\r\n") . $itembody, $html);
 			}
 			// keeps the organizer and notifies them of the forward
