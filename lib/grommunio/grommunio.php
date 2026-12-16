@@ -1620,7 +1620,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				],
 			];
 		}
-		mapi_table_restrict($hierarchytable, $restriction, TBL_BATCH);
+		if (!mapi_table_restrict($hierarchytable, $restriction, TBL_BATCH)) {
+			SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->terminateSearchDeleteFolders(): Unable to restrict the search folder list (0x%X)", mapi_last_hresult()));
+
+			return false;
+		}
 
 		$folders = mapi_table_queryallrows($hierarchytable, [PR_ENTRYID, PR_DISPLAY_NAME, PR_LAST_MODIFICATION_TIME]);
 
