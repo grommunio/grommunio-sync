@@ -2161,7 +2161,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			}
 		}
 		$stateMessage = $this->getStateMessage($devid, $type, $key, $counter);
-		$state = base64_decode(readMapiPropStream($stateMessage, PR_BODY));
+
+		try {
+			$state = base64_decode(readMapiPropStream($stateMessage, PR_BODY));
+		}
+		catch (MAPIException $ex) {
+			$ex->setHandled();
+
+			throw new StateNotFoundException(sprintf("Grommunio->GetState(): Could not read the state message of '%s' (counter: %s): 0x%08X", $key, Utils::PrintAsString($counter), $ex->getCode()));
+		}
 
 		if ($state && $state[0] === '{') {
 			$jsonDec = json_decode($state);
@@ -2395,15 +2403,22 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$stateFolderContents = mapi_folder_getcontentstable($this->stateFolder, MAPI_ASSOCIATED);
 		if ($stateFolderContents) {
 			mapi_table_restrict($stateFolderContents, $restriction);
-			$rowCnt = mapi_table_getrowcount($stateFolderContents);
-			if ($rowCnt == 1) {
-				$stateFolderRows = mapi_table_queryrows($stateFolderContents, [PR_ENTRYID], 0, 1);
-
-				return mapi_msgstore_openentry($this->defaultstore, $stateFolderRows[0][PR_ENTRYID]);
+			// another request may remove the state meanwhile, so the rows are
+			// read at once, and an empty entry id would open the store root
+			$stateFolderRows = mapi_table_queryrows($stateFolderContents, [PR_ENTRYID], 0, 2) ?: [];
+			if (count($stateFolderRows) == 1 && !empty($stateFolderRows[0][PR_ENTRYID])) {
+				try {
+					$stateMessage = mapi_msgstore_openentry($this->defaultstore, $stateFolderRows[0][PR_ENTRYID]);
+					if ($stateMessage) {
+						return $stateMessage;
+					}
+				}
+				catch (MAPIException $ex) {
+					$ex->setHandled();
+				}
 			}
-
-			if ($rowCnt > 1) {
-				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->getStateMessage(): Cleaning up duplicated state messages '%s' (%d)", $messageName, $rowCnt));
+			elseif (count($stateFolderRows) > 1) {
+				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->getStateMessage(): Cleaning up duplicated state messages '%s' (%d)", $messageName, mapi_table_getrowcount($stateFolderContents)));
 				$this->CleanStates($devid, $type, $key, $counter, true);
 			}
 		}
@@ -2459,9 +2474,22 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 
 			$encodedState = base64_encode((string) $jsonEncodedState);
 			$encodedStateLength = strlen($encodedState);
-			mapi_setprops($stateMessage, [PR_LAST_VERB_EXECUTED => is_int($counter) ? $counter : 0]);
-			writeMapiPropStream($stateMessage, PR_BODY, $encodedState);
-			mapi_savechanges($stateMessage);
+
+			try {
+				mapi_setprops($stateMessage, [PR_LAST_VERB_EXECUTED => is_int($counter) ? $counter : 0]);
+				writeMapiPropStream($stateMessage, PR_BODY, $encodedState);
+				$saved = mapi_savechanges($stateMessage);
+			}
+			catch (MAPIException $ex) {
+				$ex->setHandled();
+				$saved = false;
+			}
+			// another request removed the state, it is not created again
+			if (!$saved) {
+				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->setStateMessage(): Could not save the state message of '%s' (counter: %s): 0x%08X", $key, Utils::PrintAsString($counter), mapi_last_hresult()));
+
+				return false;
+			}
 
 			return $encodedStateLength;
 		}
