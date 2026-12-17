@@ -30,6 +30,7 @@ class Sync extends RequestProcessor {
 		// Contains all requested folders (containers)
 		$sc = new SyncCollections();
 		$status = SYNC_STATUS_SUCCESS;
+		$unknownFolderStatus = false;
 		$wbxmlproblem = false;
 		$emptysync = false;
 		$this->singleFolder = true;
@@ -161,8 +162,18 @@ class Sync extends RequestProcessor {
 							SLog::Write(LOGLEVEL_DEBUG, sprintf("GetFolderClassFromCacheByID from Device Manager: '%s' for id:'%s'", $spa->GetContentClass(), $spa->GetFolderId()));
 						}
 						catch (NoHierarchyCacheAvailableException) {
-							$status = SYNC_STATUS_FOLDERHIERARCHYCHANGED;
-							self::$deviceManager->ForceFullResync();
+							// a folder which is not in an available hierarchy, like the
+							// All Mailboxes view of Apple Mail, fails the request without
+							// a full resync, so the states of the other folders are kept
+							if (self::$deviceManager->IsHierarchyStateAvailable()) {
+								SLog::Write(LOGLEVEL_INFO, sprintf("HandleSync(): folder id '%s' is unknown to the device", $folderid));
+								$unknownFolderStatus = ($synckey === "0") ? SYNC_STATUS_OBJECTNOTFOUND : SYNC_STATUS_FOLDERHIERARCHYCHANGED;
+								$status = $unknownFolderStatus;
+							}
+							else {
+								$status = SYNC_STATUS_FOLDERHIERARCHYCHANGED;
+								self::$deviceManager->ForceFullResync();
+							}
 						}
 					}
 
@@ -832,8 +843,16 @@ class Sync extends RequestProcessor {
 
 		// global status
 		// SYNC_COMMONSTATUS_* start with values from 101
-		if ($status != SYNC_COMMONSTATUS_SUCCESS && ($status == SYNC_STATUS_FOLDERHIERARCHYCHANGED || $status > 100)) {
-			self::$deviceManager->AnnounceProcessStatus($folderid, $status);
+		// an unknown folder fails the whole request with a global status
+		if ($unknownFolderStatus !== false) {
+			$status = $unknownFolderStatus;
+		}
+		if ($unknownFolderStatus !== false || ($status != SYNC_COMMONSTATUS_SUCCESS && ($status == SYNC_STATUS_FOLDERHIERARCHYCHANGED || $status > 100))) {
+			// a folder the device asks for without a sync key tells nothing
+			// about its hierarchy, the loop detection must not count it
+			if ($status != SYNC_STATUS_OBJECTNOTFOUND) {
+				self::$deviceManager->AnnounceProcessStatus($folderid, $status);
+			}
 			$this->sendStartTags();
 			self::$encoder->startTag(SYNC_STATUS);
 			self::$encoder->content($status);

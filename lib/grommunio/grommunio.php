@@ -43,6 +43,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public const FREEBUSYENUMBLOCKS = 50;
 	public const MAXFREEBUSYSLOTS = 32767; // max length of 32k for the MergedFreeBusy element is allowed
 	public const HALFHOURSECONDS = 1800;
+	public const MAXSEARCHRESULTS = 100; // the most results of a Search
+	public const SEARCHRESULTSLIFETIME = 86400;
+	public const MAXFINDLIST = 1000; // the most Find matches kept for further pages
+	public const MAXFINDSEARCHES = 30; // the Finds of a device whose matches are kept
+	public const SEARCHFOLDERMAXAGE = 3600; // a search folder unchanged for longer is left from a broken request
 
 	/**
 	 * Constructor of the grommunio Backend.
@@ -1473,7 +1478,6 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	public function GetMailboxSearchResults($cpo) {
 		$items = [];
 		$flags = 0;
-		$searchFolder = $this->getSearchFolder();
 		$searchFolders = [];
 
 		if ($cpo->GetFindSearchId()) {
@@ -1491,10 +1495,12 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 		else {
 			SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->GetMailboxSearchResults(): Do SEARCH"));
+			$searchRange = self::parseSearchRange($cpo->GetSearchRange());
+			if ($searchRange === false) {
+				throw new StatusException(sprintf("Grommunio->GetMailboxSearchResults(): invalid range '%s'", $cpo->GetSearchRange()), SYNC_SEARCHSTATUS_STORE_REQINVALID);
+			}
 			$searchRestriction = $this->getSearchRestriction($cpo);
-			$searchRange = explode('-', (string) $cpo->GetSearchRange());
 			$searchFolderId = $cpo->GetSearchFolderid();
-			$range = $cpo->GetSearchRange();
 
 			// if subfolders are required, do a recursive search
 			if ($cpo->GetSearchDeepTraversal()) {
@@ -1515,41 +1521,313 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			// Mail's "All Mailboxes" sends neither a folder nor DeepTraversal and found nothing)
 			$flags |= SEARCH_RECURSIVE;
 		}
-		mapi_folder_setsearchcriteria($searchFolder, $searchRestriction, $searchFolders, $flags);
+		if (!$cpo->GetFindSearchId()) {
+			[$matches, $total] = $this->getMatches("search", $searchRestriction, $searchFolders, $flags, $searchRange, self::MAXSEARCHRESULTS, (bool) $cpo->GetSearchRebuildResults(), null);
 
-		$table = mapi_folder_getcontentstable($searchFolder);
-		$searchStart = time();
-		// do the search and wait for all the results available
-		while (time() - $searchStart < SEARCH_WAIT) {
-			$searchcriteria = mapi_folder_getsearchcriteria($searchFolder);
-			if (($searchcriteria["searchstate"] & SEARCH_REBUILD) == 0) {
-				break;
-			} // Search is done
-			sleep(1);
+			return $this->getSearchResultPage($matches, $total > self::MAXSEARCHRESULTS, $searchRange);
 		}
-		mapi_table_sort($table, [
-			PR_IMPORTANCE => TABLE_SORT_DESCEND,
-			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
-		]);
 
-		// if the search range is set limit the result to it, otherwise return all found messages
-		$rows = (is_array($searchRange) && isset($searchRange[0], $searchRange[1])) ?
-			mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], $searchRange[0], $searchRange[1] - $searchRange[0] + 1) :
-			mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], 0, SEARCH_MAXRESULTS);
+		// if the search range is set limit the result to it, otherwise return the first found messages
+		if (is_array($searchRange) && isset($searchRange[0], $searchRange[1])) {
+			$start = (int) $searchRange[0];
+			$end = (int) $searchRange[1];
+		}
+		else {
+			$start = 0;
+			$end = SEARCH_MAXRESULTS - 1;
+		}
+		[$matches, $total] = $this->getMatches("find", $searchRestriction, $searchFolders, $flags, [$start, $end], self::MAXFINDLIST, false, $cpo->GetFindSearchId());
+		if ($end >= self::MAXFINDLIST && $total > self::MAXFINDLIST) {
+			// beyond the kept matches
+			[$page, $total] = $this->searchMatches($searchRestriction, $searchFolders, $flags, $start, $end - $start + 1);
+			$matches = [];
+			foreach ($page as $i => $match) {
+				$matches[$start + $i] = $match;
+			}
+		}
 
-		$items['searchtotal'] = mapi_table_getrowcount($table);
+		$items['searchtotal'] = $total;
 		$items["range"] = $range;
-		for ($i = 0, $cnt = count($rows); $i < $cnt; ++$i) {
-			$items[$i]['class'] = 'Email';
-			$items[$i]['longid'] = bin2hex((string) $rows[$i][PR_ENTRYID]);
-			$items[$i]['serverid'] = bin2hex((string) $rows[$i][PR_SOURCE_KEY]);
+		for ($i = $start; $i <= $end && isset($matches[$i]); ++$i) {
+			$items[$i - $start]['class'] = 'Email';
+			$items[$i - $start]['longid'] = $matches[$i][0];
+			$items[$i - $start]['serverid'] = $matches[$i][1];
 		}
 
 		return $items;
 	}
 
 	/**
-	 * Terminates a search for a given PID.
+	 * Parses the Range of a Search request.
+	 *
+	 * @param mixed $range
+	 *
+	 * @return null|array|bool start and end index, null without a Range, false if it is invalid
+	 */
+	private static function parseSearchRange($range) {
+		if ($range === null || $range === false) {
+			return null;
+		}
+		if (!preg_match('/^(\d+)-(\d+)$/', (string) $range, $m) || (int) $m[1] > (int) $m[2]) {
+			return false;
+		}
+
+		return [(int) $m[1], (int) $m[2]];
+	}
+
+	/**
+	 * Returns the entry ids and source keys of the first $limit matches of a
+	 * Search or Find, and the number of all matches. The
+	 * matches of the last Search of a device are kept, and a Search with the
+	 * same criteria gets them again, without searching, unless it asks to
+	 * rebuild the results. So new messages only show up after a rebuild.
+	 * The matches of the last MAXFINDSEARCHES Finds are kept separately, by
+	 * their SearchId, for further pages of the same Find. A further page
+	 * with another SearchId gets the latest Find with the same criteria.
+	 * Kept matches in the requested range whose message is gone are
+	 * removed, and the following matches move up.
+	 *
+	 * @param string      $kind        "search" or "find"
+	 * @param array       $restriction
+	 * @param array       $folders
+	 * @param int         $flags
+	 * @param null|array  $range       start and end index
+	 * @param int         $limit
+	 * @param bool        $rebuild     if kept matches must not be used
+	 * @param null|string $searchid    the SearchId of a Find
+	 *
+	 * @return array
+	 */
+	private function getMatches($kind, $restriction, $folders, $flags, $range, $limit, $rebuild, $searchid) {
+		$key = $this->getMatchesKey($kind, $searchid);
+		$criteria = md5(serialize([$restriction, $folders, $flags]));
+		[$start, $end] = $range ?? [0, $limit - 1];
+		$kept = $rebuild ? null : $this->getData($key);
+		$usable = fn ($kept) => is_array($kept) && ($kept['criteria'] ?? null) === $criteria && is_array($kept['matches'] ?? null) && is_int($kept['total'] ?? null);
+		if ($kind === "find" && !$usable($kept) && $start > 0) {
+			foreach ($this->getData($this->getFindSearchesKey()) ?? [] as $find) {
+				if (($find['criteria'] ?? null) === $criteria) {
+					$key = $this->getMatchesKey($kind, $find['searchid']);
+					$kept = $this->getData($key);
+
+					break;
+				}
+			}
+		}
+		if ($usable($kept)) {
+			$matches = $kept['matches'];
+			$gone = 0;
+			for ($i = $start; $i <= $end && $i < count($matches);) {
+				if ($this->messageExists($matches[$i][0])) {
+					++$i;
+
+					continue;
+				}
+				array_splice($matches, $i, 1);
+				++$gone;
+			}
+			if ($gone > 0) {
+				$kept['matches'] = $matches;
+				$kept['total'] -= $gone;
+				$this->setData($kept, $key, self::SEARCHRESULTSLIFETIME);
+			}
+			SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->getMatches(): %d %s matches from the list of an earlier request, %d of them gone", count($matches) + $gone, $kind, $gone));
+
+			return [$matches, $kept['total']];
+		}
+
+		[$matches, $total] = $this->searchMatches($restriction, $folders, $flags, 0, $limit);
+		$this->setData(['criteria' => $criteria, 'matches' => $matches, 'total' => $total], $key, self::SEARCHRESULTSLIFETIME);
+		if ($kind === "find") {
+			$this->addFindSearch($searchid, $criteria);
+		}
+
+		return [$matches, $total];
+	}
+
+	/**
+	 * Puts a Find first in the list of the kept Finds of this device, and
+	 * removes the matches of the Finds beyond MAXFINDSEARCHES.
+	 *
+	 * @param null|string $searchid
+	 * @param string      $criteria
+	 */
+	private function addFindSearch($searchid, $criteria) {
+		$finds = [['searchid' => $searchid, 'criteria' => $criteria]];
+		foreach ($this->getData($this->getFindSearchesKey()) ?? [] as $find) {
+			if (($find['searchid'] ?? null) === $searchid) {
+				continue;
+			}
+			if (count($finds) < self::MAXFINDSEARCHES) {
+				$finds[] = $find;
+			}
+			elseif ($this->getRedis()) {
+				$this->getRedis()->delKey($this->getMatchesKey("find", $find['searchid'] ?? null));
+			}
+		}
+		$this->setData($finds, $this->getFindSearchesKey(), self::SEARCHRESULTSLIFETIME);
+	}
+
+	/**
+	 * Returns the key of the kept matches of the Search or of a Find of this
+	 * device.
+	 *
+	 * @param string      $kind     "search" or "find"
+	 * @param null|string $searchid the SearchId of a Find
+	 *
+	 * @return string
+	 */
+	private function getMatchesKey($kind, $searchid = null) {
+		$key = sprintf("grommunio-sync:%sresults:%s:%s", $kind, Request::GetDeviceID(), Request::GetAuthUserString());
+
+		return $kind === "find" ? $key . ":" . $searchid : $key;
+	}
+
+	/**
+	 * Returns the key of the list of the kept Finds of this device.
+	 *
+	 * @return string
+	 */
+	private function getFindSearchesKey() {
+		return sprintf("grommunio-sync:findsearches:%s:%s", Request::GetDeviceID(), Request::GetAuthUserString());
+	}
+
+	/**
+	 * Checks if a message still exists.
+	 *
+	 * @param string $entryid hex entry id
+	 *
+	 * @return bool
+	 */
+	private function messageExists($entryid) {
+		try {
+			return (bool) @mapi_msgstore_openentry($this->store, hex2bin($entryid));
+		}
+		catch (MAPIException) {
+			return false;
+		}
+	}
+
+	/**
+	 * Returns the requested part of the search results.
+	 * Without a Range, all results are returned without Range and Total.
+	 * The Range is limited to the results, and when it reaches the end of
+	 * the MAXSEARCHRESULTS retrievable results while more messages matched,
+	 * the store status is SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE. Range and
+	 * Total are only set when results are returned.
+	 *
+	 * @param array      $matches entry id and source key of the first matches
+	 * @param bool       $more    if more messages matched
+	 * @param null|array $range   start and end index
+	 *
+	 * @return array
+	 */
+	private function getSearchResultPage($matches, $more, $range) {
+		$items = [];
+		$page = $matches;
+		if ($range !== null) {
+			[$start, $end] = $range;
+			if ($more && $end >= self::MAXSEARCHRESULTS - 1) {
+				$items['storestatus'] = SYNC_SEARCHSTATUS_STORE_ENDOFRETRANGE;
+			}
+			$page = array_slice($matches, $start, $end - $start + 1);
+			if (!empty($page)) {
+				$items['range'] = sprintf("%d-%d", $start, $start + count($page) - 1);
+				$items['searchtotal'] = count($matches);
+			}
+		}
+		foreach ($page as $i => [$entryid, $sourcekey]) {
+			$items[$i]['class'] = 'Email';
+			$items[$i]['longid'] = $entryid;
+			$items[$i]['serverid'] = $sourcekey;
+		}
+
+		return $items;
+	}
+
+	/**
+	 * Searches in a search folder of this process and returns the entry ids
+	 * and source keys of $count matches from $offset on, and the number of
+	 * all matches. The search folder is removed again right away, since the
+	 * matches are kept elsewhere and no other request may use the folder.
+	 *
+	 * @param array $restriction
+	 * @param array $folders
+	 * @param int   $flags
+	 * @param int   $offset
+	 * @param int   $count
+	 *
+	 * @return array
+	 */
+	private function searchMatches($restriction, $folders, $flags, $offset, $count) {
+		$searchFolder = $this->getSearchFolder();
+		$table = $this->runSearch($searchFolder, $restriction, $folders, $flags);
+		$matches = [];
+		foreach (mapi_table_queryrows($table, [PR_ENTRYID, PR_SOURCE_KEY], $offset, $count) as $row) {
+			$matches[] = [bin2hex((string) $row[PR_ENTRYID]), bin2hex((string) $row[PR_SOURCE_KEY])];
+		}
+		$total = mapi_table_getrowcount($table);
+		unset($table, $searchFolder);
+		$this->TerminateSearch(@getmypid());
+
+		return [$matches, $total];
+	}
+
+	/**
+	 * Starts the search, waits until the search folder is filled, at most
+	 * SEARCH_WAIT seconds, and returns its sorted contents table.
+	 *
+	 * @param mapiFolderObject $searchFolder
+	 * @param array            $restriction
+	 * @param array            $folders
+	 * @param int              $flags
+	 *
+	 * @return mapiTableObject
+	 */
+	private function runSearch($searchFolder, $restriction, $folders, $flags) {
+		$entryid = mapi_getprops($searchFolder, [PR_ENTRYID])[PR_ENTRYID] ?? false;
+		// subscribe before the search starts, so that its completion can not be missed
+		$sink = @mapi_sink_create();
+		$subscription = ($sink && $entryid) ? @mapi_msgstore_advise($this->store, $entryid, fnevSearchComplete, $sink) : false;
+		mapi_folder_setsearchcriteria($searchFolder, $restriction, $folders, $flags);
+
+		$start = microtime(true);
+		$completed = false;
+		while (!$completed && microtime(true) - $start < SEARCH_WAIT) {
+			$searchcriteria = mapi_folder_getsearchcriteria($searchFolder);
+			if (($searchcriteria["searchstate"] & SEARCH_REBUILD) == 0) {
+				$completed = true;
+
+				break;
+			}
+			// the notification comes before the rebuild flag is cleared,
+			// without a subscription this waits one second
+			$notifications = $sink ? @mapi_sink_timedwait($sink, 1000) : sleep(1);
+			foreach (is_array($notifications) ? $notifications : [] as $notification) {
+				if ($notification['eventtype'] == fnevSearchComplete && ($notification['entryid'] ?? false) === $entryid) {
+					$completed = true;
+				}
+			}
+		}
+		if ($subscription !== false) {
+			@mapi_msgstore_unadvise($this->store, $subscription);
+		}
+		SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->runSearch(): search %s after %.3f s", $completed ? "completed" : "timed out", microtime(true) - $start));
+
+		// a table opened during the search only gets all rows a little after the completion notification
+		$table = mapi_folder_getcontentstable($searchFolder);
+		mapi_table_sort($table, [
+			PR_MESSAGE_DELIVERY_TIME => TABLE_SORT_DESCEND,
+		]);
+
+		return $table;
+	}
+
+	/**
+	 * Terminates a search for a given PID. Search folders left over from
+	 * broken requests are removed with it, but only those unchanged for
+	 * SEARCHFOLDERMAXAGE, since the others might belong to running requests,
+	 * of any device of the store.
 	 *
 	 * @param int $pid
 	 *
@@ -1582,8 +1860,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return false;
 		}
 
-		// do first folder deletion with the requested PID
-		return $this->terminateSearchDeleteFolders($finderfolder, $pid, 0);
+		$this->terminateSearchDeleteFolders($finderfolder, $pid, 0);
+
+		return $this->terminateSearchDeleteFolders($finderfolder, "", time() - self::SEARCHFOLDERMAXAGE);
 	}
 
 	/**
@@ -1596,10 +1875,11 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	private function terminateSearchDeleteFolders($finderfolder, $pid, $since) {
 		$hierarchytable = mapi_folder_gethierarchytable($finderfolder);
 
+		// the folder of a PID by its full name, so that it does not match the PIDs starting with it
 		$restriction = [
 			RES_CONTENT,
 			[
-				FUZZYLEVEL => FL_PREFIX,
+				FUZZYLEVEL => $pid === "" ? FL_PREFIX : FL_FULLSTRING,
 				ULPROPTAG => PR_DISPLAY_NAME,
 				VALUE => [PR_DISPLAY_NAME => "grommunio-sync Search Folder " . $pid],
 			],
@@ -1626,19 +1906,8 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			return false;
 		}
 
-		$folders = mapi_table_queryallrows($hierarchytable, [PR_ENTRYID, PR_DISPLAY_NAME, PR_LAST_MODIFICATION_TIME]);
-
-		$last = 0;
-		foreach ($folders as $folder) {
-			if ($folder[PR_LAST_MODIFICATION_TIME] && $last < $folder[PR_LAST_MODIFICATION_TIME]) {
-				$last = $folder[PR_LAST_MODIFICATION_TIME];
-			}
+		foreach (mapi_table_queryallrows($hierarchytable, [PR_ENTRYID]) as $folder) {
 			mapi_folder_deletefolder($finderfolder, $folder[PR_ENTRYID]);
-		}
-
-		// call recursivly once to delete older search folders than the one we had an PID to search for
-		if ($pid !== "" && $last > 0) {
-			$this->terminateSearchDeleteFolders($finderfolder, "", $last);
 		}
 
 		return true;
@@ -1892,7 +2161,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			}
 		}
 		$stateMessage = $this->getStateMessage($devid, $type, $key, $counter);
-		$state = base64_decode(readMapiPropStream($stateMessage, PR_BODY));
+
+		try {
+			$state = base64_decode(readMapiPropStream($stateMessage, PR_BODY));
+		}
+		catch (MAPIException $ex) {
+			$ex->setHandled();
+
+			throw new StateNotFoundException(sprintf("Grommunio->GetState(): Could not read the state message of '%s' (counter: %s): 0x%08X", $key, Utils::PrintAsString($counter), $ex->getCode()));
+		}
 
 		if ($state && $state[0] === '{') {
 			$jsonDec = json_decode($state);
@@ -2126,15 +2403,22 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$stateFolderContents = mapi_folder_getcontentstable($this->stateFolder, MAPI_ASSOCIATED);
 		if ($stateFolderContents) {
 			mapi_table_restrict($stateFolderContents, $restriction);
-			$rowCnt = mapi_table_getrowcount($stateFolderContents);
-			if ($rowCnt == 1) {
-				$stateFolderRows = mapi_table_queryrows($stateFolderContents, [PR_ENTRYID], 0, 1);
-
-				return mapi_msgstore_openentry($this->defaultstore, $stateFolderRows[0][PR_ENTRYID]);
+			// another request may remove the state meanwhile, so the rows are
+			// read at once, and an empty entry id would open the store root
+			$stateFolderRows = mapi_table_queryrows($stateFolderContents, [PR_ENTRYID], 0, 2) ?: [];
+			if (count($stateFolderRows) == 1 && !empty($stateFolderRows[0][PR_ENTRYID])) {
+				try {
+					$stateMessage = mapi_msgstore_openentry($this->defaultstore, $stateFolderRows[0][PR_ENTRYID]);
+					if ($stateMessage) {
+						return $stateMessage;
+					}
+				}
+				catch (MAPIException $ex) {
+					$ex->setHandled();
+				}
 			}
-
-			if ($rowCnt > 1) {
-				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->getStateMessage(): Cleaning up duplicated state messages '%s' (%d)", $messageName, $rowCnt));
+			elseif (count($stateFolderRows) > 1) {
+				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->getStateMessage(): Cleaning up duplicated state messages '%s' (%d)", $messageName, mapi_table_getrowcount($stateFolderContents)));
 				$this->CleanStates($devid, $type, $key, $counter, true);
 			}
 		}
@@ -2190,9 +2474,22 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 
 			$encodedState = base64_encode((string) $jsonEncodedState);
 			$encodedStateLength = strlen($encodedState);
-			mapi_setprops($stateMessage, [PR_LAST_VERB_EXECUTED => is_int($counter) ? $counter : 0]);
-			writeMapiPropStream($stateMessage, PR_BODY, $encodedState);
-			mapi_savechanges($stateMessage);
+
+			try {
+				mapi_setprops($stateMessage, [PR_LAST_VERB_EXECUTED => is_int($counter) ? $counter : 0]);
+				writeMapiPropStream($stateMessage, PR_BODY, $encodedState);
+				$saved = mapi_savechanges($stateMessage);
+			}
+			catch (MAPIException $ex) {
+				$ex->setHandled();
+				$saved = false;
+			}
+			// another request removed the state, it is not created again
+			if (!$saved) {
+				SLog::Write(LOGLEVEL_WARN, sprintf("Grommunio->setStateMessage(): Could not save the state message of '%s' (counter: %s): 0x%08X", $key, Utils::PrintAsString($counter), mapi_last_hresult()));
+
+				return false;
+			}
 
 			return $encodedStateLength;
 		}
@@ -2918,7 +3215,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$restriction = [
 			RES_CONTENT,
 			[
-				FUZZYLEVEL => FL_PREFIX,
+				FUZZYLEVEL => FL_FULLSTRING,
 				ULPROPTAG => PR_DISPLAY_NAME,
 				VALUE => [PR_DISPLAY_NAME => $folderName],
 			],

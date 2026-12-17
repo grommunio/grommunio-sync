@@ -103,7 +103,13 @@ class SyncFindProperties extends SyncObject {
 		$fp->importance = $mail->importance;
 		$fp->read = $mail->read;
 		$fp->isdraft = empty($mail->isdraft) ? 0 : 1;
-		$fp->preview = stream_get_contents($mail->asbody->data, 254);
+		// cut the preview between characters, a cut through a multibyte
+		// character leaves invalid UTF-8 and Apple Mail stops at that result
+		$preview = (string) stream_get_contents($mail->asbody->data, 255);
+		if (strlen($preview) > 254) {
+			$preview = Utils::Utf8_truncate($preview, 254);
+		}
+		$fp->preview = $preview;
 		$fp->hasattachments = empty($mail->attachments) ? 0 : 1;
 		$fp->from = $mail->from;
 

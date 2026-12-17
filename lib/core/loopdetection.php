@@ -312,25 +312,6 @@ class LoopDetection extends InterProcessData {
 	}
 
 	/**
-	 * Gets the PID of an outdated search process.
-	 *
-	 * Returns false if there isn't any process
-	 *
-	 * @return bool
-	 */
-	public function ProcessLoopDetectionGetOutdatedSearchPID() {
-		$stack = $this->getProcessStack();
-		if (count($stack) > 1) {
-			$se = $stack[0];
-			if ($se['cc'] == GSync::COMMAND_SEARCH || $se['cc'] == GSync::COMMAND_FIND) {
-				return $se['pid'];
-			}
-		}
-
-		return false;
-	}
-
-	/**
 	 * Inserts or updates the current process entry on the stack.
 	 *
 	 * @return bool
