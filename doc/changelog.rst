@@ -1,3 +1,74 @@
+grommunio-sync 2.8 (2026-12-17)
+===============================
+
+Fixes:
+
+* Search and Find deleting all search folders of the store, including those
+  of grommunio-web and Outlook
+* HTML body of a contact sent by the device lost
+* Umlauts garbled in HTML bodies of items not in UTF-8, when saved on the
+  device (e.g. drafts from Outlook) and when appointments, contacts, tasks
+  and notes, or emails with only an RTF body, were sent to the device
+* Umlauts of the original garbled in SmartReply and SmartForward, and in the
+  body of a forwarded calendar item (the latter needs mapi-header-php 2.5)
+* Old body still shown by Outlook after it was changed or cleared on the
+  device (contacts, tasks, notes and appointments)
+* Contacts with a picture above SYNC_CONTACTS_MAXPICTURESIZE not
+  synchronized (now synchronized without the picture)
+* Requests failing when another request removed the sync states of the
+  device at the same time
+* All Mailboxes view of Apple Mail forcing a full resync of all folders
+* Ping reporting changes in unmonitored folders with an invalid sync state
+* Searches without a folder and DeepTraversal (e.g. All Mailboxes of iOS
+  Mail) finding nothing
+* Searches running side by side, e.g. from Apple Mail, returning no results
+  now and then
+* Search failing without a Range or when a result was deleted or moved in
+  the meantime
+* Apple Mail dropping all Find results from the first preview cut within a
+  multibyte character
+* Appointments saved from the device without a sent time and reminder
+  delta, which EWS clients failed to read
+* Unauthenticated requests of some clients answered with HTTP 413 instead
+  of 401 (needs fastcgi_intercept_errors off, as in the shipped nginx
+  configuration)
+* Error page listing the arguments of the called functions in its trace,
+  e.g. the password of a user disabled for grommunio-sync, unless PHP was
+  set to omit them (zend.exception_ignore_args, as in the shipped nginx
+  configuration)
+* Deprecation notices with PHP 8.2 to 8.5, e.g. for empty requests,
+  truncated base64 query strings and dynamic properties of sync objects
+
+Enhancements:
+
+* OIDC bearer token authentication through gromox (requires a gromox newer
+  than 3.14 and USE_FULLEMAIL_FOR_LOGIN): OIDC_AUTH_MODE legacy (default),
+  mixed or oidc, OIDC_AUTHORIZATION_URI, OIDC_USERID_CLAIM, OIDC_CLIENT_ID,
+  OIDC_TRUSTED_ISSUERS and OIDC_BASIC_ONLY_USER_AGENTS for clients that
+  only cope with Basic; bearer tokens need HTTPS, and the shipped nginx
+  configuration now passes the Authorization header and the HTTPS flag to
+  PHP (see doc/oidc.rst)
+* Search and Find results returned as soon as the search completes, not
+  after a second at least
+* Further pages of a Search or Find, and a repeated Search, answered from
+  the matches kept in Redis for a day instead of a new search: the first
+  100 of the last Search and the first 1000 of each of the last 30 Finds of
+  a device
+
+Behavioral changes:
+
+* UNSET_UNDEFINED_PROPERTIES true by default, as on Exchange: a contact,
+  task or (before AS 16) appointment changed on a device without a
+  Supported list (e.g. iOS) loses the properties the device omitted, except
+  body and contact picture; an empty Supported list keeps all properties;
+  a kept config.php that still sets it to false keeps the old behaviour
+* Search limited to the first 100 results (store status 12 if more
+  matched), SEARCH_MAXRESULTS only for a Find without a Range
+* Repeated Search with the same criteria as the last one showing new
+  messages only after the client asks to rebuild the results or a day
+  later
+* Search and Find results sorted newest first, not by importance first
+
 grommunio-sync 2.7 (2026-10-10)
 ===============================
 
