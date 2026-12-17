@@ -1416,6 +1416,8 @@ class MAPIProvider {
 
 			if ($hasBody && isset($message->asbody->type) && $message->asbody->type == SYNC_BODYPREFERENCE_HTML && isset($message->asbody->data)) {
 				$props[$emailprops["html"]] = stream_get_contents($message->asbody->data);
+				// the device sends UTF-8
+				$props[$emailmap["internetcpid"]] = INTERNET_CPID_UTF8;
 			}
 			elseif ($hasBody && isset($message->asbody->type) && $message->asbody->type == SYNC_BODYPREFERENCE_PLAIN && isset($message->asbody->data)) {
 				$props[$emailprops["body"]] = stream_get_contents($message->asbody->data);
@@ -3322,15 +3324,21 @@ class MAPIProvider {
 		if (Request::GetProtocolVersion() >= 12.0) {
 			$message->asbody = new SyncBaseBody();
 			$message->asbody->type = $bpReturnType;
-			if (isset($message->internetcpid) && $bpReturnType == SYNC_BODYPREFERENCE_HTML) {
+			$cpid = null;
+			if ($bpReturnType == SYNC_BODYPREFERENCE_HTML) {
+				$cpid = $message instanceof SyncMail ? $message->internetcpid : (mapi_getprops($mapimessage, [PR_INTERNET_CPID])[PR_INTERNET_CPID] ?? null);
+			}
+			if (isset($cpid)) {
 				// if PR_HTML is UTF-8 we can stream it directly, else we have to convert to UTF-8 & wrap it
-				if ($message->internetcpid == INTERNET_CPID_UTF8) {
+				if ($cpid == INTERNET_CPID_UTF8) {
 					$message->asbody->data = MAPIStreamWrapper::Open($stream, $truncateHtmlSafe);
 				}
 				else {
 					$body = $this->mapiReadStream($stream, $streamsize);
-					$message->asbody->data = StringStreamWrapper::Open(Utils::ConvertCodepageStringToUtf8($message->internetcpid, $body), $truncateHtmlSafe);
-					$message->internetcpid = INTERNET_CPID_UTF8;
+					$message->asbody->data = StringStreamWrapper::Open(MAPIUtils::ConvertHtmlToUtf8($cpid, $body), $truncateHtmlSafe);
+					if ($message instanceof SyncMail) {
+						$message->internetcpid = INTERNET_CPID_UTF8;
+					}
 				}
 			}
 			else {
@@ -3589,6 +3597,8 @@ class MAPIProvider {
 
 				case SYNC_BODYPREFERENCE_HTML:
 					$props[$appointmentprops["html"]] = stream_get_contents($asbody->data);
+					// the device sends UTF-8
+					$props[PR_INTERNET_CPID] = INTERNET_CPID_UTF8;
 					break;
 
 				case SYNC_BODYPREFERENCE_MIME:

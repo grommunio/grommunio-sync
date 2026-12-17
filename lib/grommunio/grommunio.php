@@ -590,26 +590,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 						$this->copyAttachments($mapimessage, $fwmessage);
 					}
 
+					// PR_BODY is UTF-8 in any code page
 					if (strlen($body) > 0) {
-						$fwbody = readMapiPropStream($fwmessage, PR_BODY);
-						// if only the old message's cpid is set, convert from old charset to utf-8
-						if (isset($cpid[$sendMailProps["internetcpid"]]) && $cpid[$sendMailProps["internetcpid"]] != INTERNET_CPID_UTF8) {
-							SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->SendMail(): convert plain forwarded message charset (only fw set) from '%s' to '65001'", $cpid[$sendMailProps["internetcpid"]]));
-							$fwbody = Utils::ConvertCodepageStringToUtf8($cpid[$sendMailProps["internetcpid"]], $fwbody);
-						}
-
-						$mapiprops[$sendMailProps["body"]] = $body . "\r\n\r\n" . $fwbody;
+						$mapiprops[$sendMailProps["body"]] = $body . "\r\n\r\n" . readMapiPropStream($fwmessage, PR_BODY);
 					}
 
 					if (strlen($bodyHtml) > 0) {
-						$fwbodyHtml = readMapiPropStream($fwmessage, PR_HTML);
-						// if only new message's cpid is set, convert to UTF-8
-						if (isset($cpid[$sendMailProps["internetcpid"]]) && $cpid[$sendMailProps["internetcpid"]] != INTERNET_CPID_UTF8) {
-							SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->SendMail(): convert html forwarded message charset (only fw set) from '%s' to '65001'", $cpid[$sendMailProps["internetcpid"]]));
-							$fwbodyHtml = Utils::ConvertCodepageStringToUtf8($cpid[$sendMailProps["internetcpid"]], $fwbodyHtml);
-						}
-
+						$fwbodyHtml = MAPIUtils::ConvertHtmlToUtf8($cpid[$sendMailProps["internetcpid"]] ?? INTERNET_CPID_UTF8, readMapiPropStream($fwmessage, PR_HTML));
 						$mapiprops[$sendMailProps["html"]] = $bodyHtml . "<br><br>" . $fwbodyHtml;
+						$mapiprops[$sendMailProps["internetcpid"]] = INTERNET_CPID_UTF8;
 					}
 				}
 			}
@@ -3104,6 +3093,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				$html = isset($sm->asbody->type) && $sm->asbody->type == SYNC_BODYPREFERENCE_HTML;
 				$body = stream_get_contents($sm->asbody->data);
 				$itembody = readMapiPropStream($item, $html ? PR_HTML : PR_BODY);
+				if ($html) {
+					$itembody = MAPIUtils::ConvertHtmlToUtf8(mapi_getprops($item, [PR_INTERNET_CPID])[PR_INTERNET_CPID] ?? INTERNET_CPID_UTF8, $itembody);
+				}
 				$mr->setMeetingTimeInfo($body . ($html ? "<br><br>" : "\r\n\r\n") . $itembody, $html);
 			}
 			// keeps the organizer and notifies them of the forward
