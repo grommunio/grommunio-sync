@@ -60,6 +60,8 @@ class SyncMail extends SyncObject {
 	public $isdraft;
 	public $bcc;
 	public $send;
+	// the draft was sent by a previous request (not streamed)
+	public $wassent;
 
 	// hidden properties for FIND Command
 	public $Displaycc;

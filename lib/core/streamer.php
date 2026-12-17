@@ -452,6 +452,28 @@ class Streamer implements JsonSerializable {
 	}
 
 	/**
+	 * Returns a hash of the decoded data. Streams are read and rewound.
+	 *
+	 * @return string
+	 */
+	public function GetHash() {
+		$vars = get_object_vars($this);
+		unset($vars['mapping']);
+		array_walk_recursive($vars, function (&$value) {
+			if ($value instanceof self) {
+				$value = $value::class . $value->GetHash();
+			}
+			elseif (is_resource($value)) {
+				$data = stream_get_contents($value, -1, 0);
+				rewind($value);
+				$value = hash('sha256', (string) $data);
+			}
+		});
+
+		return hash('sha256', serialize($vars));
+	}
+
+	/**
 	 * JsonSerializable interface method.
 	 *
 	 * Serializes the object to a value that can be serialized natively by json_encode()
