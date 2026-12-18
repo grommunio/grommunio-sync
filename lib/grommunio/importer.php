@@ -570,7 +570,7 @@ class ImportChangesICS implements IImportChanges {
 			 */
 
 			// grommunio-sync #113: workaround blocking notifications on this item
-			$entryid = mapi_msgstore_entryidfromsourcekey($this->store, hex2bin($fsk), hex2bin((string) $sk));
+			$entryid = mapi_msgstore_entryidfromsourcekey($this->store, $this->folderid, hex2bin((string) $sk));
 			if ($entryid !== false) {
 				GSync::ReplyCatchMark(bin2hex($entryid));
 			}
@@ -583,18 +583,22 @@ class ImportChangesICS implements IImportChanges {
 		}
 		// yeah OL sucks
 		else {
-			if (!$fsk) {
-				throw new StatusException(sprintf("ImportChangesICS->ImportMessageReadFlag('%s','%d'): Error setting read state. The message is in another folder but id is unknown as no short folder id is available. Please remove your device states to fully resync your device. Operation ignored.", $id, $flags), SYNC_STATUS_OBJECTNOTFOUND);
-			}
 			$store = GSync::GetBackend()->GetMAPIStoreForFolderId(GSync::GetAdditionalSyncFolderStore($fsk), $fsk);
+			if (!$store) {
+				throw new StatusException(sprintf("ImportChangesICS->ImportMessageReadFlag('%s','%d'): Error, store is not available", $id, $flags), SYNC_STATUS_OBJECTNOTFOUND);
+			}
 			$entryid = mapi_msgstore_entryidfromsourcekey($store, hex2bin((string) $fsk), hex2bin((string) $sk));
-			$realMessage = mapi_msgstore_openentry($store, $entryid);
+			$realMessage = $entryid ? mapi_msgstore_openentry($store, $entryid) : false;
+			if (!$realMessage) {
+				throw new StatusException(sprintf("ImportChangesICS->ImportMessageReadFlag('%s','%d'): Error, unable to open message: 0x%X", $id, $flags, mapi_last_hresult()), SYNC_STATUS_OBJECTNOTFOUND);
+			}
 			$flag = 0;
 			if ($flags == 0) {
 				$flag |= CLEAR_READ_FLAG;
 			}
-			$p = mapi_message_setreadflag($realMessage, $flag);
-			SLog::Write(LOGLEVEL_DEBUG, sprintf("ImportChangesICS->ImportMessageReadFlag('%s','%d'): setting readflag on message: 0x%X", $id, $flags, mapi_last_hresult()));
+			if (!mapi_message_setreadflag($realMessage, $flag)) {
+				throw new StatusException(sprintf("ImportChangesICS->ImportMessageReadFlag('%s','%d'): Error setting read state: 0x%X", $id, $flags, mapi_last_hresult()), SYNC_STATUS_OBJECTNOTFOUND);
+			}
 		}
 
 		return $response;
