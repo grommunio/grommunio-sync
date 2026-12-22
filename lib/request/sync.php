@@ -471,6 +471,7 @@ class Sync extends RequestProcessor {
 
 						// unset the importer
 						$this->importer = false;
+						$repeated = [];
 
 						$nchanges = 0;
 						WBXMLDecoder::ResetInWhile("syncActions");
@@ -588,7 +589,18 @@ class Sync extends RequestProcessor {
 									}
 
 									if ($folderStatus == SYNC_STATUS_SUCCESS) {
-										$this->importMessage($spa, $actiondata, $element[EN_TAG], $message, $clientid, $serverid, $foldertype, $nchanges);
+										$command = [$element[EN_TAG], $message, $clientid, $serverid, $foldertype, $nchanges];
+										$hash = $this->getCommandHash(...$command);
+										$actiondata["commands"][$hash] = true;
+
+										// a repeated request is imported when all of its commands are known
+										if (!empty($actiondata["failstate"])) {
+											$repeated[] = [$hash, $command];
+										}
+										else {
+											$this->importMessage($spa, $actiondata, ...$command);
+											$this->keepAnswer($actiondata, $hash, ...$command);
+										}
 									}
 									else {
 										SLog::Write(LOGLEVEL_WARN, "Ignored incoming change, folder status indicates problem.");
@@ -606,6 +618,10 @@ class Sync extends RequestProcessor {
 							if (!self::$decoder->getElementEndTag()) { // end add/change/delete/move
 								return false;
 							}
+						}
+
+						if ($folderStatus == SYNC_STATUS_SUCCESS && $repeated) {
+							$folderStatus = $this->importRepeated($sc, $spa, $actiondata, $repeated);
 						}
 
 						if ($folderStatus == SYNC_STATUS_SUCCESS && $this->importer !== false) {
@@ -639,8 +655,11 @@ class Sync extends RequestProcessor {
 					// save the failsafe state
 					if (!empty($actiondata["statusids"])) {
 						unset($actiondata["failstate"]);
-						$actiondata["failedsyncstate"] = $sc->GetParameter($spa, "state");
-						self::$deviceManager->GetStateManager()->SetSyncFailState($actiondata);
+						self::$deviceManager->GetStateManager()->SetSyncFailState([
+							"commands" => $actiondata["commands"],
+							"answers" => $actiondata["answers"] ?? [],
+							"failedsyncstate" => $sc->GetParameter($spa, "state"),
+						]);
 					}
 
 					if ($folderStatus == SYNC_STATUS_FOLDERHIERARCHYCHANGED || $folderStatus > 100) {
@@ -1504,17 +1523,10 @@ class Sync extends RequestProcessor {
 					throw new StatusException(sprintf("Sync->getImporter(): no importer for folder id %s/%s", $spa->GetFolderId(), $spa->GetBackendFolderId()), SYNC_STATUS_FOLDERHIERARCHYCHANGED);
 				}
 
-				// if there is a valid state obtained after importing changes in a previous loop, we use that state
-				if (isset($actiondata["failstate"], $actiondata["failstate"]["failedsyncstate"])) {
-					$this->importer->Config($actiondata["failstate"]["failedsyncstate"], $spa->GetConflict());
+				// for a repeated request the state is chosen in importRepeated()
+				if (empty($actiondata["failstate"])) {
+					$this->configImporter($spa, $sc->GetParameter($spa, "state"));
 				}
-				else {
-					$this->importer->Config($sc->GetParameter($spa, "state"), $spa->GetConflict());
-				}
-
-				// the CPO is also needed by the importer to check if imported changes are inside the sync window
-				$this->importer->ConfigContentParameters($spa->GetCPO());
-				$this->importer->LoadConflicts($spa->GetCPO(), $sc->GetParameter($spa, "state"));
 			}
 		}
 		catch (StatusException $stex) {
@@ -1522,6 +1534,221 @@ class Sync extends RequestProcessor {
 		}
 
 		return $status;
+	}
+
+	/**
+	 * Configures the importer and its conflict detection with a sync state.
+	 *
+	 * @param SyncParameters $spa   SyncParameters object
+	 * @param string         $state
+	 *
+	 * @throws StatusException
+	 */
+	private function configImporter($spa, $state) {
+		$this->importer->Config($state, $spa->GetConflict());
+
+		// the CPO is also needed by the importer to check if imported changes are inside the sync window
+		$this->importer->ConfigContentParameters($spa->GetCPO());
+		$this->importer->LoadConflicts($spa->GetCPO(), $state);
+	}
+
+	/**
+	 * Imports the commands of a request which was made before with the same
+	 * sync key. What was done then is answered, but not done again.
+	 *
+	 * @param SyncCollection $sc         SyncCollection object
+	 * @param SyncParameters $spa        SyncParameters object
+	 * @param array          $actiondata Actiondata array
+	 * @param array          $commands   list of hash and arguments for importMessage()
+	 *
+	 * @return int status, SYNC_STATUS_SUCCESS if there were no errors
+	 */
+	private function importRepeated($sc, $spa, &$actiondata, $commands) {
+		$failstate = $actiondata["failstate"];
+
+		// The state of the previous request contains all of its changes. If one of
+		// them is not repeated, the device would never get to know about it.
+		$complete = !array_diff_key($failstate["commands"], $actiondata["commands"]);
+		$answers = $failstate["answers"];
+
+		if (!$complete) {
+			// only new items are kept, the others could have been changed again
+			$answers = array_filter($answers, fn ($answer) => $answer["todo"] == SYNC_ADD);
+			$answers = array_map(fn ($answer) => ["instate" => false] + $answer, $answers);
+		}
+
+		// new items stay known, also if this request does not contain them
+		$actiondata["answers"] = array_filter($answers, fn ($answer) => $answer["todo"] == SYNC_ADD);
+
+		try {
+			$this->configImporter($spa, $complete ? $failstate["failedsyncstate"] : $sc->GetParameter($spa, "state"));
+		}
+		catch (StatusException $stex) {
+			return $stex->getCode();
+		}
+
+		$executed = [];
+		foreach ($commands as [$hash, $command]) {
+			[, $message, , $serverid] = $command;
+
+			// commands for the same item are executed in their order
+			$answer = isset($executed[$serverid]) ? false : ($answers[$hash] ?? false);
+
+			// The deletion of an item which is not in the state would not be exported.
+			// It is saved again, but a mail which was sent is only removed again.
+			if ($answer && !$answer["instate"] && !$this->itemExists($spa, $answer["response"]["serverid"])) {
+				if ($message instanceof SyncMail && isset($message->send)) {
+					$message->wassent = $answer["status"] === SYNC_STATUS_SUCCESS;
+				}
+				$answer = false;
+			}
+
+			if ($answer) {
+				$this->repeatAnswer($spa, $actiondata, $answer, ...$command);
+				$actiondata["answers"][$hash] = $answer;
+			}
+			else {
+				$this->importMessage($spa, $actiondata, ...$command);
+				$this->keepAnswer($actiondata, $hash, ...$command);
+				if ($serverid !== false) {
+					$executed[$serverid] = true;
+				}
+			}
+		}
+
+		return SYNC_STATUS_SUCCESS;
+	}
+
+	/**
+	 * Checks if an item is still available in its folder.
+	 *
+	 * @param SyncParameters $spa      SyncParameters object
+	 * @param string         $serverid
+	 *
+	 * @return bool
+	 */
+	private function itemExists($spa, $serverid) {
+		try {
+			// Fetch() changes the truncation
+			return (bool) self::$backend->Fetch($spa->GetBackendFolderId(), $serverid, clone $spa->GetCPO());
+		}
+		catch (StatusException) {
+			return false;
+		}
+	}
+
+	/**
+	 * Returns a hash to recognize a repeated command. The parameters are those
+	 * of importMessage(), the message must not have been imported yet.
+	 *
+	 * @param int    $todo
+	 * @param mixed  $message
+	 * @param string $clientid
+	 * @param string $serverid
+	 * @param string $foldertype
+	 *
+	 * @return string
+	 */
+	private function getCommandHash($todo, $message, $clientid, $serverid, $foldertype) {
+		return hash("sha256", serialize([$todo, $clientid, $serverid, $foldertype, $message ? $message->GetHash() : false]));
+	}
+
+	/**
+	 * Returns the id used for a command in the actiondata.
+	 *
+	 * @param int    $todo
+	 * @param mixed  $message
+	 * @param string $clientid
+	 * @param string $serverid
+	 *
+	 * @return string
+	 */
+	private function getActionId($todo, $message, $clientid, $serverid) {
+		if ($todo == SYNC_ADD) {
+			return $clientid;
+		}
+
+		// AS 16: an occurrence is identified by the series and its InstanceId
+		if ($todo == SYNC_MODIFY && $message instanceof SyncAppointment && !empty($message->instanceid)) {
+			return $serverid . "/" . $message->instanceid;
+		}
+
+		return $serverid;
+	}
+
+	/**
+	 * Keeps the answer to a command which changed something, for the case that
+	 * the device repeats it. Failed commands are tried again instead.
+	 *
+	 * @param array  $actiondata Actiondata array
+	 * @param string $hash       see getCommandHash()
+	 * @param int    $todo
+	 * @param mixed  $message
+	 * @param string $clientid
+	 * @param string $serverid
+	 */
+	private function keepAnswer(&$actiondata, $hash, $todo, $message, $clientid, $serverid) {
+		$id = $this->getActionId($todo, $message, $clientid, $serverid);
+		$status = $actiondata["statusids"][$id] ?? false;
+		$response = match ($todo) {
+			SYNC_ADD => $actiondata["clientids"][$id] ?? false,
+			SYNC_MODIFY => $actiondata["modifyids"][$id] ?? false,
+			default => false,
+		};
+
+		// a draft which could not be sent has an error status, but it was saved
+		if ($todo == SYNC_ADD ? !empty($response->serverid) : $status === SYNC_STATUS_SUCCESS) {
+			$actiondata["answers"][$hash] = [
+				"todo" => $todo,
+				"instate" => true,
+				"status" => $status,
+				"response" => $this->packResponse($response),
+			];
+		}
+	}
+
+	/**
+	 * Answers a command as before, without executing it.
+	 *
+	 * @param SyncParameters $spa        SyncParameters object
+	 * @param array          $actiondata Actiondata array
+	 * @param array          $answer     see keepAnswer()
+	 * @param int            $todo
+	 * @param mixed          $message
+	 * @param string         $clientid
+	 * @param string         $serverid
+	 */
+	private function repeatAnswer($spa, &$actiondata, $answer, $todo, $message, $clientid, $serverid) {
+		self::$deviceManager->SetHeartbeatStateIntegrity($spa->GetFolderId(), $spa->GetUuid(), $spa->GetUuidCounter());
+
+		// make sure no messages are sent back
+		self::$deviceManager->SetWindowSize($spa->GetFolderId(), 0);
+
+		$id = $this->getActionId($todo, $message, $clientid, $serverid);
+		$response = is_array($answer["response"]) ?
+			$this->unpackResponse($answer["response"], Utils::GetResponseFromMessageClass($message::class)) : false;
+		$actiondata["statusids"][$id] = $answer["status"];
+
+		switch ($todo) {
+			case SYNC_ADD:
+				$actiondata["clientids"][$id] = $response;
+				break;
+
+			case SYNC_MODIFY:
+				if ($id !== $serverid) {
+					$actiondata["instanceids"][$id] = [$serverid, $message->instanceid, !empty($message->instanceiddelete)];
+				}
+				if ($response) {
+					$actiondata["modifyids"][$id] = $response;
+				}
+				break;
+
+			case SYNC_REMOVE:
+				$actiondata["removeids"][] = $id;
+				break;
+		}
+
+		SLog::Write(LOGLEVEL_INFO, sprintf("Mobile loop detected! The command for message '%s' was executed before. Replying with known status: %s", $id, $answer["status"]));
 	}
 
 	/**
@@ -1566,161 +1793,164 @@ class Sync extends RequestProcessor {
 		// mark this state as used, e.g. for HeartBeat
 		self::$deviceManager->SetHeartbeatStateIntegrity($spa->GetFolderId(), $spa->GetUuid(), $spa->GetUuidCounter());
 
-		// Detect incoming loop
-		// messages which were created/removed before will not have the same action executed again
-		// if a message is edited we perform this action "again", as the message could have been changed on the mobile in the meantime
-		$ignoreMessage = false;
-		if ($actiondata["failstate"]) {
-			// message was ADDED before, do NOT add it again
-			if ($todo == SYNC_ADD && isset($actiondata["failstate"]["clientids"][$clientid])) {
-				$ignoreMessage = true;
+		// SMS sync is not supported, SMS changes from the device are acknowledged but not saved
+		switch ($todo) {
+			case SYNC_MODIFY:
+				self::$topCollector->AnnounceInformation(sprintf("Saving modified message %d", $messageCount));
 
-				// make sure no messages are sent back
-				self::$deviceManager->SetWindowSize($spa->GetFolderId(), 0);
+				$modifyid = $this->getActionId($todo, $message, $clientid, $serverid);
+				if ($modifyid !== $serverid) {
+					$actiondata["instanceids"][$modifyid] = [$serverid, $message->instanceid, !empty($message->instanceiddelete)];
+				}
 
-				$actiondata["clientids"][$clientid] = $actiondata["failstate"]["clientids"][$clientid];
-				$actiondata["statusids"][$clientid] = $actiondata["failstate"]["statusids"][$clientid];
-
-				SLog::Write(LOGLEVEL_INFO, sprintf("Mobile loop detected! Incoming new message '%s' was created on the server before. Replying with known new server id: %s", $clientid, $actiondata["clientids"][$clientid]));
-			}
-
-			// message was REMOVED before, do NOT attempt to remove it again
-			if ($todo == SYNC_REMOVE && isset($actiondata["failstate"]["removeids"][$serverid])) {
-				$ignoreMessage = true;
-
-				// make sure no messages are sent back
-				self::$deviceManager->SetWindowSize($spa->GetFolderId(), 0);
-
-				$actiondata["removeids"][$serverid] = $actiondata["failstate"]["removeids"][$serverid];
-				$actiondata["statusids"][$serverid] = $actiondata["failstate"]["statusids"][$serverid];
-
-				SLog::Write(LOGLEVEL_INFO, sprintf("Mobile loop detected! Message '%s' was deleted by the mobile before. Replying with known status: %s", $clientid, $actiondata["statusids"][$serverid]));
-			}
-		}
-
-		if (!$ignoreMessage) {
-			// SMS sync is not supported, SMS changes from the device are acknowledged but not saved
-			switch ($todo) {
-				case SYNC_MODIFY:
-					self::$topCollector->AnnounceInformation(sprintf("Saving modified message %d", $messageCount));
-
-					// AS 16: an occurrence is identified by the series and its InstanceId
-					$modifyid = $serverid;
-					if ($message instanceof SyncAppointment && !empty($message->instanceid)) {
-						$modifyid = $serverid . "/" . $message->instanceid;
-						$actiondata["instanceids"][$modifyid] = [$serverid, $message->instanceid, !empty($message->instanceiddelete)];
+				try {
+					// ignore sms messages
+					if ($foldertype == "SMS" || stripos($serverid, self::GSYNCIGNORESMS) !== false) {
+						SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
+						$actiondata["statusids"][$modifyid] = SYNC_STATUS_SUCCESS;
 					}
-
-					try {
-						// ignore sms messages
-						if ($foldertype == "SMS" || stripos($serverid, self::GSYNCIGNORESMS) !== false) {
-							SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
-							$actiondata["statusids"][$modifyid] = SYNC_STATUS_SUCCESS;
-						}
-						// check incoming message without logging WARN messages about errors
-						elseif (!($message instanceof SyncObject) || !$this->checkChange($message)) {
-							$actiondata["modifyids"][$modifyid] = false;
-							$actiondata["statusids"][$modifyid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
-						}
-						else {
-							// if there is just a read flag change, import it via ImportMessageReadFlag()
-							if (isset($message->read) && !isset($message->flag) && $message->getCheckedParameters() < 3) {
-								$response = $this->importer->ImportMessageReadFlag($serverid, $message->read);
-							}
-							else {
-								$response = $this->importer->ImportMessageChange($serverid, $message);
-							}
-
-							$response->serverid = $serverid;
-							$actiondata["modifyids"][$modifyid] = $response;
-							$actiondata["statusids"][$modifyid] = SYNC_STATUS_SUCCESS;
-						}
-					}
-					catch (StatusException $stex) {
-						// failed changes are reported to the device
+					// check incoming message without logging WARN messages about errors
+					elseif (!($message instanceof SyncObject) || !$this->checkChange($message)) {
 						$actiondata["modifyids"][$modifyid] = false;
-						$actiondata["statusids"][$modifyid] = $stex->getCode();
+						$actiondata["statusids"][$modifyid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
 					}
-					break;
-
-				case SYNC_ADD:
-					self::$topCollector->AnnounceInformation(sprintf("Creating new message from mobile %d", $messageCount));
-
-					try {
-						// mark the message as new message so SyncObject->Check() can differentiate
-						$message->flags = SYNC_NEWMESSAGE;
-
-						// ignore sms messages
-						if ($foldertype == "SMS") {
-							SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
-							// return a fake serverid which we can identify later
-							$actiondata["clientids"][$clientid] = self::GSYNCIGNORESMS . $clientid;
-							$actiondata["statusids"][$clientid] = SYNC_STATUS_SUCCESS;
-						}
-						// check incoming message without logging WARN messages about errors
-						elseif (!($message instanceof SyncObject) || !$message->Check(true)) {
-							$actiondata["clientids"][$clientid] = false;
-							$actiondata["statusids"][$clientid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
-						}
-						// AS 16.0 allows to add emails only as drafts to the drafts folder,
-						// adding emails with older versions is accepted as before
-						elseif ($message instanceof SyncMail && Request::GetProtocolVersion() >= 16.0 &&
-								self::$deviceManager->GetFolderTypeFromCacheById($spa->GetFolderId()) != SYNC_FOLDER_TYPE_DRAFTS) {
-							SLog::Write(LOGLEVEL_INFO, sprintf("Sync->importMessage(): email '%s' can only be added as draft to the drafts folder", $clientid));
-							$actiondata["clientids"][$clientid] = false;
-							$actiondata["statusids"][$clientid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
+					else {
+						// if there is just a read flag change, import it via ImportMessageReadFlag()
+						if (isset($message->read) && !isset($message->flag) && $message->getCheckedParameters() < 3) {
+							$response = $this->importer->ImportMessageReadFlag($serverid, $message->read);
 						}
 						else {
-							$actiondata["clientids"][$clientid] = false;
-							$response = $this->importer->ImportMessageChange(false, $message);
-							$actiondata["clientids"][$clientid] = $response;
-							// a draft which was saved but could not be sent
-							$actiondata["statusids"][$clientid] = !empty($response->submitstatus) ? $response->submitstatus : SYNC_STATUS_SUCCESS;
+							$response = $this->importer->ImportMessageChange($serverid, $message);
 						}
+
+						$response->serverid = $serverid;
+						$actiondata["modifyids"][$modifyid] = $response;
+						$actiondata["statusids"][$modifyid] = SYNC_STATUS_SUCCESS;
 					}
-					catch (StatusException $stex) {
-						$actiondata["statusids"][$clientid] = $stex->getCode();
+				}
+				catch (StatusException $stex) {
+					// failed changes are reported to the device
+					$actiondata["modifyids"][$modifyid] = false;
+					$actiondata["statusids"][$modifyid] = $stex->getCode();
+				}
+				break;
+
+			case SYNC_ADD:
+				self::$topCollector->AnnounceInformation(sprintf("Creating new message from mobile %d", $messageCount));
+
+				try {
+					// mark the message as new message so SyncObject->Check() can differentiate
+					$message->flags = SYNC_NEWMESSAGE;
+
+					// ignore sms messages
+					if ($foldertype == "SMS") {
+						SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
+						// return a fake serverid which we can identify later
+						$actiondata["clientids"][$clientid] = self::GSYNCIGNORESMS . $clientid;
+						$actiondata["statusids"][$clientid] = SYNC_STATUS_SUCCESS;
 					}
-					break;
+					// check incoming message without logging WARN messages about errors
+					elseif (!($message instanceof SyncObject) || !$message->Check(true)) {
+						$actiondata["clientids"][$clientid] = false;
+						$actiondata["statusids"][$clientid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
+					}
+					// AS 16.0 allows to add emails only as drafts to the drafts folder,
+					// adding emails with older versions is accepted as before
+					elseif ($message instanceof SyncMail && Request::GetProtocolVersion() >= 16.0 &&
+							self::$deviceManager->GetFolderTypeFromCacheById($spa->GetFolderId()) != SYNC_FOLDER_TYPE_DRAFTS) {
+						SLog::Write(LOGLEVEL_INFO, sprintf("Sync->importMessage(): email '%s' can only be added as draft to the drafts folder", $clientid));
+						$actiondata["clientids"][$clientid] = false;
+						$actiondata["statusids"][$clientid] = SYNC_STATUS_CLIENTSERVERCONVERSATIONERROR;
+					}
+					else {
+						$actiondata["clientids"][$clientid] = false;
+						$response = $this->importer->ImportMessageChange(false, $message);
+						$actiondata["clientids"][$clientid] = $response;
+						// a draft which was saved but could not be sent
+						$actiondata["statusids"][$clientid] = !empty($response->submitstatus) ? $response->submitstatus : SYNC_STATUS_SUCCESS;
+					}
+				}
+				catch (StatusException $stex) {
+					$actiondata["statusids"][$clientid] = $stex->getCode();
+				}
+				break;
 
-				case SYNC_REMOVE:
-					self::$topCollector->AnnounceInformation(sprintf("Deleting message removed on mobile %d", $messageCount));
+			case SYNC_REMOVE:
+				self::$topCollector->AnnounceInformation(sprintf("Deleting message removed on mobile %d", $messageCount));
 
-					try {
-						$actiondata["removeids"][] = $serverid;
-						// ignore sms messages
-						if ($foldertype == "SMS" || stripos($serverid, self::GSYNCIGNORESMS) !== false) {
-							SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
-							$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
-						}
-						else {
-							// if message deletions are to be moved, move them
-							if ($spa->GetDeletesAsMoves()) {
-								$folderid = self::$backend->GetWasteBasket();
+				try {
+					$actiondata["removeids"][] = $serverid;
+					// ignore sms messages
+					if ($foldertype == "SMS" || stripos($serverid, self::GSYNCIGNORESMS) !== false) {
+						SLog::Write(LOGLEVEL_DEBUG, "SMS sync are not supported. Ignoring message.");
+						$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
+					}
+					else {
+						// if message deletions are to be moved, move them
+						if ($spa->GetDeletesAsMoves()) {
+							$folderid = self::$backend->GetWasteBasket();
 
-								if ($folderid) {
-									$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
-									$this->importer->ImportMessageMove($serverid, $folderid);
+							if ($folderid) {
+								$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
+								$this->importer->ImportMessageMove($serverid, $folderid);
 
-									break;
-								}
-
-								SLog::Write(LOGLEVEL_WARN, "Message should be moved to WasteBasket, but the Backend did not return a destination ID. Message is hard deleted now!");
+								break;
 							}
 
-							$this->importer->ImportMessageDeletion($serverid);
-							$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
+							SLog::Write(LOGLEVEL_WARN, "Message should be moved to WasteBasket, but the Backend did not return a destination ID. Message is hard deleted now!");
 						}
+
+						$this->importer->ImportMessageDeletion($serverid);
+						$actiondata["statusids"][$serverid] = SYNC_STATUS_SUCCESS;
 					}
-					catch (StatusException $stex) {
-						if ($stex->getCode() != SYNC_MOVEITEMSSTATUS_SUCCESS) {
-							$actiondata["statusids"][$serverid] = SYNC_STATUS_OBJECTNOTFOUND;
-						}
+				}
+				catch (StatusException $stex) {
+					if ($stex->getCode() != SYNC_MOVEITEMSSTATUS_SUCCESS) {
+						$actiondata["statusids"][$serverid] = SYNC_STATUS_OBJECTNOTFOUND;
 					}
-					break;
-			}
-			SLog::Write(LOGLEVEL_DEBUG, "Sync->importMessage(): message imported");
+				}
+				break;
 		}
+		SLog::Write(LOGLEVEL_DEBUG, "Sync->importMessage(): message imported");
+	}
+
+	/**
+	 * Converts the response to an item to an array for the failsafe state.
+	 *
+	 * @param mixed $response
+	 *
+	 * @return mixed
+	 */
+	private function packResponse($response) {
+		if (!is_object($response)) {
+			return $response;
+		}
+
+		$data = array_filter(get_object_vars($response), fn ($value) => $value !== null);
+		if (isset($data["asattachments"])) {
+			$data["asattachments"] = array_map($this->packResponse(...), $data["asattachments"]);
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Restores a response from the failsafe state.
+	 *
+	 * @param array      $data
+	 * @param SyncObject $response empty object to be filled
+	 *
+	 * @return SyncObject
+	 */
+	private function unpackResponse($data, $response) {
+		foreach ($data as $name => $value) {
+			if ($name == "asattachments") {
+				$value = array_map(fn ($attachment) => $this->unpackResponse($attachment, new SyncBaseAttachment()), $value);
+			}
+			$response->{$name} = $value;
+		}
+
+		return $response;
 	}
 
 	/**

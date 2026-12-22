@@ -447,7 +447,9 @@ class ImportChangesICS implements IImportChanges {
 			// The sender is set by the server when the mail is submitted.
 			if ($message instanceof SyncMail && isset($message->send)) {
 				try {
-					$this->mapiprovider->SubmitMessage($this->store, $mapimessage);
+					if (empty($message->wassent)) {
+						$this->mapiprovider->SubmitMessage($this->store, $mapimessage);
+					}
 				}
 				catch (StatusException $stex) {
 					if ($id) {

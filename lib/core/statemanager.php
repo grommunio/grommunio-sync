@@ -230,17 +230,25 @@ class StateManager {
 		}
 
 		try {
-			return $this->statemachine->GetState($this->device->GetDeviceId(), IStateMachine::FAILSAFE, $this->uuid, $this->oldStateCounter, $this->deleteOldStates);
+			$state = $this->statemachine->GetState($this->device->GetDeviceId(), IStateMachine::FAILSAFE, $this->uuid, $this->oldStateCounter, $this->deleteOldStates);
 		}
 		catch (StateNotFoundException) {
 			return false;
 		}
+
+		// states of older versions are JSON with a damaged sync state, they are not used
+		if (!is_string($state) || !str_starts_with($state, 'a:')) {
+			return false;
+		}
+		$state = @unserialize($state, ['allowed_classes' => false]);
+
+		return isset($state["commands"], $state["answers"], $state["failedsyncstate"]) ? $state : false;
 	}
 
 	/**
 	 * Writes the failsafe sync state for the current (old) synckey.
 	 *
-	 * @param mixed $syncstate
+	 * @param array $syncstate without objects
 	 *
 	 * @return bool
 	 */
@@ -249,7 +257,8 @@ class StateManager {
 			return false;
 		}
 
-		return $this->statemachine->SetState($syncstate, $this->device->GetDeviceId(), IStateMachine::FAILSAFE, $this->uuid, $this->oldStateCounter);
+		// not JSON, as it contains binary data
+		return $this->statemachine->SetState(serialize($syncstate), $this->device->GetDeviceId(), IStateMachine::FAILSAFE, $this->uuid, $this->oldStateCounter);
 	}
 
 	/**
