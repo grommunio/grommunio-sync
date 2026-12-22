@@ -210,23 +210,22 @@ class GetItemEstimate extends RequestProcessor {
 		self::$encoder->startWBXML();
 		self::$encoder->startTag(SYNC_GETITEMESTIMATE_GETITEMESTIMATE);
 
-		$status = SYNC_GETITEMESTSTATUS_SUCCESS;
+		$countStatus = SYNC_GETITEMESTSTATUS_SUCCESS;
 		// look for changes in all collections
 
 		try {
 			$sc->CountChanges();
 		}
 		catch (StatusException) {
-			$status = SYNC_GETITEMESTSTATUS_COLLECTIONINVALID;
+			$countStatus = SYNC_GETITEMESTSTATUS_COLLECTIONINVALID;
 		}
 		$changes = $sc->GetChangedFolderIds();
 
 		foreach ($sc as $folderid => $spa) {
 			self::$encoder->startTag(SYNC_GETITEMESTIMATE_RESPONSE);
 
-			if ($sc->GetParameter($spa, "status")) {
-				$status = $sc->GetParameter($spa, "status");
-			}
+			// the status of one collection must not carry over to the next
+			$status = $sc->GetParameter($spa, "status") ?: $countStatus;
 
 			self::$encoder->startTag(SYNC_GETITEMESTIMATE_STATUS);
 			self::$encoder->content($status);
