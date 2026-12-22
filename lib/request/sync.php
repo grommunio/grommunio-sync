@@ -31,6 +31,7 @@ class Sync extends RequestProcessor {
 		$sc = new SyncCollections();
 		$status = SYNC_STATUS_SUCCESS;
 		$unknownFolderStatus = false;
+		$folderFailed = false;
 		$wbxmlproblem = false;
 		$emptysync = false;
 		$this->singleFolder = true;
@@ -78,6 +79,9 @@ class Sync extends RequestProcessor {
 
 					// read class, synckey and folderid without SyncParameters Object for now
 					$class = $synckey = $folderid = false;
+					$performaction = false;
+					// a failure of this folder only, $status is the one of the whole request
+					$folderStatus = SYNC_STATUS_SUCCESS;
 
 					// if there are already collections in SyncCollections, this is min. the second folder
 					if ($sc->HasCollections()) {
@@ -141,7 +145,7 @@ class Sync extends RequestProcessor {
 					}
 					catch (StateInvalidException) {
 						$spa = new SyncParameters();
-						$status = SYNC_STATUS_INVALIDSYNCKEY;
+						$folderStatus = SYNC_STATUS_INVALIDSYNCKEY;
 						self::$topCollector->AnnounceInformation("State invalid - Resync folder", $this->singleFolder);
 						self::$deviceManager->ForceFolderResync($folderid);
 						$this->saveMultiFolderInfo("exception", "StateInvalidException");
@@ -480,7 +484,7 @@ class Sync extends RequestProcessor {
 								break;
 							}
 
-							if ($status == SYNC_STATUS_SUCCESS) {
+							if ($folderStatus == SYNC_STATUS_SUCCESS) {
 								++$nchanges;
 							}
 
@@ -579,15 +583,15 @@ class Sync extends RequestProcessor {
 
 								default:
 									// get the importer
-									if ($this->importer === false) {
-										$status = $this->getImporter($sc, $spa, $actiondata);
+									if ($this->importer === false && $folderStatus == SYNC_STATUS_SUCCESS) {
+										$folderStatus = $this->getImporter($sc, $spa, $actiondata);
 									}
 
-									if ($status == SYNC_STATUS_SUCCESS) {
+									if ($folderStatus == SYNC_STATUS_SUCCESS) {
 										$this->importMessage($spa, $actiondata, $element[EN_TAG], $message, $clientid, $serverid, $foldertype, $nchanges);
 									}
 									else {
-										SLog::Write(LOGLEVEL_WARN, "Ignored incoming change, global status indicates problem.");
+										SLog::Write(LOGLEVEL_WARN, "Ignored incoming change, folder status indicates problem.");
 									}
 									break;
 							}
@@ -604,7 +608,7 @@ class Sync extends RequestProcessor {
 							}
 						}
 
-						if ($status == SYNC_STATUS_SUCCESS && $this->importer !== false) {
+						if ($folderStatus == SYNC_STATUS_SUCCESS && $this->importer !== false) {
 							SLog::Write(LOGLEVEL_INFO, sprintf("Processed '%d' incoming changes", $nchanges));
 							if (!$actiondata["fetchids"]) {
 								self::$topCollector->AnnounceInformation(sprintf("%d incoming", $nchanges), $this->singleFolder);
@@ -616,7 +620,7 @@ class Sync extends RequestProcessor {
 								$sc->AddParameter($spa, "state", $this->importer->GetState());
 							}
 							catch (StatusException $stex) {
-								$status = $stex->getCode();
+								$folderStatus = $stex->getCode();
 							}
 
 							// Check if changes are requested - if not and there are no changes to be exported anyway, update folderstat!
@@ -639,6 +643,15 @@ class Sync extends RequestProcessor {
 						self::$deviceManager->GetStateManager()->SetSyncFailState($actiondata);
 					}
 
+					if ($folderStatus == SYNC_STATUS_FOLDERHIERARCHYCHANGED || $folderStatus > 100) {
+						// these fail the whole request
+						$status = $folderStatus;
+					}
+					elseif ($folderStatus != SYNC_STATUS_SUCCESS) {
+						$sc->AddParameter($spa, "status", $folderStatus);
+						$folderFailed = true;
+					}
+
 					// save actiondata
 					$sc->AddParameter($spa, "actiondata", $actiondata);
 
@@ -647,7 +660,7 @@ class Sync extends RequestProcessor {
 					}
 
 					// AS14 does not send GetChanges anymore. We should do it if there were no incoming changes
-					if (!isset($performaction) && !$sc->GetParameter($spa, "getchanges") && $spa->HasSyncKey()) {
+					if (!$performaction && $sc->GetParameter($spa, "getchanges") === null && $spa->HasSyncKey()) {
 						$sc->AddParameter($spa, "getchanges", true);
 					}
 				} // END FOLDER
@@ -754,8 +767,8 @@ class Sync extends RequestProcessor {
 			}
 		}
 
-		// HEARTBEAT
-		if ($status == SYNC_STATUS_SUCCESS && isset($hbinterval)) {
+		// HEARTBEAT - a failed folder is reported right away
+		if ($status == SYNC_STATUS_SUCCESS && !$folderFailed && isset($hbinterval)) {
 			$interval = (defined('PING_INTERVAL') && PING_INTERVAL > 0) ? PING_INTERVAL : 30;
 			$sc->SetLifetime($hbinterval);
 
@@ -863,7 +876,11 @@ class Sync extends RequestProcessor {
 		}
 
 		// Loop through requested folders
+		$requestStatus = $status;
 		foreach ($sc as $folderid => $spa) {
+			// any other status of the request is reported once, with the first folder sent
+			$status = $sc->GetParameter($spa, "status") ?: $requestStatus;
+
 			// get actiondata
 			$actiondata = $sc->GetParameter($spa, "actiondata");
 
@@ -992,7 +1009,8 @@ class Sync extends RequestProcessor {
 			// get a new synckey only if we did not reach the global limit yet
 			else {
 				// when reaching the global limit for changes of all collections, stop processing other collections
-				if ($sc->GetGlobalWindowSize() <= $this->globallyExportedItems) {
+				// a failed folder is still reported
+				if ($status == SYNC_STATUS_SUCCESS && $sc->GetGlobalWindowSize() <= $this->globallyExportedItems) {
 					SLog::Write(LOGLEVEL_DEBUG, "Global WindowSize for amount of exported changes reached, omitting output for collection.");
 
 					continue;
@@ -1026,8 +1044,7 @@ class Sync extends RequestProcessor {
 			// there is something to send here, sync folder to output
 			$this->syncFolder($sc, $spa, $exporter, $changecount, $streamimporter, $status, $newFolderStat);
 
-			// reset status for the next folder
-			$status = SYNC_STATUS_SUCCESS;
+			$requestStatus = SYNC_STATUS_SUCCESS;
 		} // END foreach collection
 
 		// SYNC_FOLDERS - only if the starttag was sent
