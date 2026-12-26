@@ -510,7 +510,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 			$mapiprops[$sendMailProps["internetcpid"]] = INTERNET_CPID_UTF8;
 
 			$bodyHtml = readMapiPropStream($mapimessage, PR_HTML);
-			$bodyHtml = Utils::ConvertCodepageStringToUtf8($props[$sendMailProps["internetcpid"]], $bodyHtml);
+			$bodyHtml = MAPIUtils::ConvertHtmlToUtf8($props[$sendMailProps["internetcpid"]], $bodyHtml);
 			$mapiprops[$sendMailProps["html"]] = $bodyHtml;
 
 			mapi_setprops($mapimessage, $mapiprops);
