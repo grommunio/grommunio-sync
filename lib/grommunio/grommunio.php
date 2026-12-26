@@ -1267,6 +1267,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				}
 			}
 
+			// 1 means no certificates
+			$certificatesRequested = (int) ($resolveRecipientsOptions->certificateretrieval ?? 1) > 1;
+
 			// MaxPictures limits the photos of the whole response
 			$pictureCount = 0;
 			foreach ($resolveRecipients->to as $i => $to) {
@@ -1275,7 +1278,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				$response->status = SYNC_RESOLVERECIPSSTATUS_SUCCESS;
 
 				// do not expand distlists here
-				$recipient = $this->resolveRecipient($to, $maxAmbiguousRecipients, false);
+				$recipient = $this->resolveRecipient($to, $maxAmbiguousRecipients, false, $certificatesRequested);
 				if (is_array($recipient) && !empty($recipient)) {
 					$response->recipientcount = 0;
 					foreach ($recipient as $entry) {
@@ -3318,13 +3321,18 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * @param string $to
 	 * @param int    $maxAmbiguousRecipients
 	 * @param bool   $expandDistlist
+	 * @param bool   $certificatesRequested
 	 *
 	 * @return array|int the recipients or a status if none was found
 	 */
-	private function resolveRecipient($to, $maxAmbiguousRecipients, $expandDistlist = true) {
+	private function resolveRecipient($to, $maxAmbiguousRecipients, $expandDistlist = true, $certificatesRequested = false) {
 		$recipient = $this->resolveRecipientGAL($to, $maxAmbiguousRecipients, $expandDistlist);
 
 		if ($recipient !== false) {
+			if ($certificatesRequested) {
+				$recipient = $this->addCertificatesFromContacts($to, $recipient);
+			}
+
 			return $recipient;
 		}
 
@@ -3335,6 +3343,37 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 
 		return SYNC_RESOLVERECIPSSTATUS_RESPONSE_UNRESOLVEDRECIP;
+	}
+
+	/**
+	 * Adds the certificates of a contact to a GAL recipient without any.
+	 *
+	 * @param string $to
+	 * @param array  $recipients
+	 *
+	 * @return array
+	 */
+	private function addCertificatesFromContacts($to, $recipients) {
+		foreach ($recipients as $recipient) {
+			if (strcasecmp((string) $recipient->emailaddress, $to) !== 0 ||
+					$recipient->certificates->status == SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_SUCCESS) {
+				continue;
+			}
+			// not every contact with this address has a certificate
+			$contacts = $this->resolveRecipientContact($to, self::MAXAMBIGUOUSRECIPIENTS);
+			foreach ($contacts ?: [] as $contact) {
+				if ($contact->certificates->status == SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_SUCCESS) {
+					SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->addCertificatesFromContacts(): Using the certificate of a contact for '%s'", $to));
+					$recipient->certificates = $contact->certificates;
+
+					break;
+				}
+			}
+
+			break;
+		}
+
+		return $recipients;
 	}
 
 	/**
