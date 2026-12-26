@@ -3498,14 +3498,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	/**
 	 * Creates SyncResolveRecipientsCertificates object for ResolveRecipients.
 	 *
-	 * @param binary $certificates
-	 * @param int    $recipientCount
+	 * @param array|false $certificates
+	 * @param int         $recipientCount
 	 *
 	 * @return SyncResolveRecipientsCertificates
 	 */
 	private function getCertificates($certificates, $recipientCount = 0) {
 		$cert = new SyncResolveRecipientsCertificates();
-		if ($certificates === false) {
+		$certificates = array_filter(array_map([$this, 'unwrapCertificate'], $certificates ?: []));
+		if (empty($certificates)) {
 			$cert->status = SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_NOVALIDCERT;
 
 			return $cert;
@@ -3515,10 +3516,42 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$cert->recipientcount = $recipientCount;
 		$cert->certificate = [];
 		foreach ($certificates as $certificate) {
-			$cert->certificate[] = base64_encode((string) $certificate);
+			$cert->certificate[] = base64_encode($certificate);
 		}
 
 		return $cert;
+	}
+
+	/**
+	 * Returns the DER certificate of a certificate property value. Outlook
+	 * wraps it in a list of settings, see MS-OXOABK 2.2.4.36.
+	 *
+	 * @param string $value
+	 *
+	 * @return false|string
+	 */
+	private function unwrapCertificate($value) {
+		$value = (string) $value;
+		// not wrapped
+		if (str_starts_with($value, "\x30")) {
+			return $value;
+		}
+
+		$pos = 0;
+		while ($pos + 4 <= strlen($value)) {
+			['tag' => $tag, 'length' => $length] = unpack('vtag/vlength', $value, $pos);
+			if ($length < 4 || $pos + $length > strlen($value)) {
+				break;
+			}
+			// KeyExchangeCertificate
+			if ($tag == 0x0003) {
+				return substr($value, $pos + 4, $length - 4);
+			}
+			$pos += $length;
+		}
+		SLog::Write(LOGLEVEL_WARN, "Grommunio->unwrapCertificate(): No encryption certificate found in the stored value");
+
+		return false;
 	}
 
 	/**
