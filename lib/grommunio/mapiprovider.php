@@ -1969,6 +1969,7 @@ class MAPIProvider {
 					$recip[PR_ADDRTYPE] = "SMTP";
 					$recip[PR_RECIPIENT_TYPE] = $attendee->attendeetype ?? MAPI_TO;
 					$recip[PR_RECIPIENT_FLAGS] = recipSendable;
+					$recip[PR_RECIPIENT_TRACKSTATUS] = $attendee->attendeestatus ?? olResponseNone;
 					$recip[PR_ENTRYID] = mapi_createoneoff($recip[PR_DISPLAY_NAME], $recip[PR_ADDRTYPE], $recip[PR_EMAIL_ADDRESS]);
 				}
 
