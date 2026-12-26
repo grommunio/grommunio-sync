@@ -1267,6 +1267,9 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				}
 			}
 
+			// 1 means no certificates
+			$certificatesRequested = (int) ($resolveRecipientsOptions->certificateretrieval ?? 1) > 1;
+
 			// MaxPictures limits the photos of the whole response
 			$pictureCount = 0;
 			foreach ($resolveRecipients->to as $i => $to) {
@@ -1275,7 +1278,7 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 				$response->status = SYNC_RESOLVERECIPSSTATUS_SUCCESS;
 
 				// do not expand distlists here
-				$recipient = $this->resolveRecipient($to, $maxAmbiguousRecipients, false);
+				$recipient = $this->resolveRecipient($to, $maxAmbiguousRecipients, false, $certificatesRequested);
 				if (is_array($recipient) && !empty($recipient)) {
 					$response->recipientcount = 0;
 					foreach ($recipient as $entry) {
@@ -3318,13 +3321,18 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	 * @param string $to
 	 * @param int    $maxAmbiguousRecipients
 	 * @param bool   $expandDistlist
+	 * @param bool   $certificatesRequested
 	 *
 	 * @return array|int the recipients or a status if none was found
 	 */
-	private function resolveRecipient($to, $maxAmbiguousRecipients, $expandDistlist = true) {
+	private function resolveRecipient($to, $maxAmbiguousRecipients, $expandDistlist = true, $certificatesRequested = false) {
 		$recipient = $this->resolveRecipientGAL($to, $maxAmbiguousRecipients, $expandDistlist);
 
 		if ($recipient !== false) {
+			if ($certificatesRequested) {
+				$recipient = $this->addCertificatesFromContacts($to, $recipient);
+			}
+
 			return $recipient;
 		}
 
@@ -3335,6 +3343,37 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		}
 
 		return SYNC_RESOLVERECIPSSTATUS_RESPONSE_UNRESOLVEDRECIP;
+	}
+
+	/**
+	 * Adds the certificates of a contact to a GAL recipient without any.
+	 *
+	 * @param string $to
+	 * @param array  $recipients
+	 *
+	 * @return array
+	 */
+	private function addCertificatesFromContacts($to, $recipients) {
+		foreach ($recipients as $recipient) {
+			if (strcasecmp((string) $recipient->emailaddress, $to) !== 0 ||
+					$recipient->certificates->status == SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_SUCCESS) {
+				continue;
+			}
+			// not every contact with this address has a certificate
+			$contacts = $this->resolveRecipientContact($to, self::MAXAMBIGUOUSRECIPIENTS);
+			foreach ($contacts ?: [] as $contact) {
+				if ($contact->certificates->status == SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_SUCCESS) {
+					SLog::Write(LOGLEVEL_DEBUG, sprintf("Grommunio->addCertificatesFromContacts(): Using the certificate of a contact for '%s'", $to));
+					$recipient->certificates = $contact->certificates;
+
+					break;
+				}
+			}
+
+			break;
+		}
+
+		return $recipients;
 	}
 
 	/**
@@ -3498,14 +3537,15 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 	/**
 	 * Creates SyncResolveRecipientsCertificates object for ResolveRecipients.
 	 *
-	 * @param binary $certificates
-	 * @param int    $recipientCount
+	 * @param array|false $certificates
+	 * @param int         $recipientCount
 	 *
 	 * @return SyncResolveRecipientsCertificates
 	 */
 	private function getCertificates($certificates, $recipientCount = 0) {
 		$cert = new SyncResolveRecipientsCertificates();
-		if ($certificates === false) {
+		$certificates = array_filter(array_map([$this, 'unwrapCertificate'], $certificates ?: []));
+		if (empty($certificates)) {
 			$cert->status = SYNC_RESOLVERECIPSSTATUS_CERTIFICATES_NOVALIDCERT;
 
 			return $cert;
@@ -3515,10 +3555,42 @@ class Grommunio extends InterProcessData implements IBackend, ISearchProvider, I
 		$cert->recipientcount = $recipientCount;
 		$cert->certificate = [];
 		foreach ($certificates as $certificate) {
-			$cert->certificate[] = base64_encode((string) $certificate);
+			$cert->certificate[] = base64_encode($certificate);
 		}
 
 		return $cert;
+	}
+
+	/**
+	 * Returns the DER certificate of a certificate property value. Outlook
+	 * wraps it in a list of settings, see MS-OXOABK 2.2.4.36.
+	 *
+	 * @param string $value
+	 *
+	 * @return false|string
+	 */
+	private function unwrapCertificate($value) {
+		$value = (string) $value;
+		// not wrapped
+		if (str_starts_with($value, "\x30")) {
+			return $value;
+		}
+
+		$pos = 0;
+		while ($pos + 4 <= strlen($value)) {
+			['tag' => $tag, 'length' => $length] = unpack('vtag/vlength', $value, $pos);
+			if ($length < 4 || $pos + $length > strlen($value)) {
+				break;
+			}
+			// KeyExchangeCertificate
+			if ($tag == 0x0003) {
+				return substr($value, $pos + 4, $length - 4);
+			}
+			$pos += $length;
+		}
+		SLog::Write(LOGLEVEL_WARN, "Grommunio->unwrapCertificate(): No encryption certificate found in the stored value");
+
+		return false;
 	}
 
 	/**
