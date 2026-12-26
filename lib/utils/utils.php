@@ -511,53 +511,6 @@ class Utils {
 	}
 
 	/**
-	 * Converts a string encoded with codepage into an UTF-8 string.
-	 *
-	 * @param int    $codepage
-	 * @param string $string
-	 *
-	 * @return string
-	 */
-	public static function ConvertCodepageStringToUtf8($codepage, $string) {
-		if (function_exists("iconv")) {
-			$charset = self::GetCodepageCharset($codepage);
-
-			return iconv($charset, "utf-8", $string);
-		}
-
-		SLog::Write(LOGLEVEL_WARN, "Utils::ConvertCodepageStringToUtf8() 'iconv' is not available. Charset conversion skipped.");
-
-		return $string;
-	}
-
-	/**
-	 * Converts a string to another charset.
-	 *
-	 * @param int    $in
-	 * @param int    $out
-	 * @param string $string
-	 *
-	 * @return string
-	 */
-	public static function ConvertCodepage($in, $out, $string) {
-		// do nothing if both charsets are the same
-		if ($in == $out) {
-			return $string;
-		}
-
-		if (function_exists("iconv")) {
-			$inCharset = self::GetCodepageCharset($in);
-			$outCharset = self::GetCodepageCharset($out);
-
-			return iconv($inCharset, $outCharset, $string);
-		}
-
-		SLog::Write(LOGLEVEL_WARN, "Utils::ConvertCodepage() 'iconv' is not available. Charset conversion skipped.");
-
-		return $string;
-	}
-
-	/**
 	 * Returns the best match of preferred body preference types.
 	 *
 	 * @param array $bpTypes

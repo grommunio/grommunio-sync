@@ -472,6 +472,12 @@ class MAPIUtils {
 	 * Converts PR_HTML from the code page of its item to UTF-8.
 	 * HTML that gromox generates, e.g. from RTF, is UTF-8 in any case.
 	 *
+	 * The code page is what the mail said of itself and need not fit the text:
+	 * gromox notes us-ascii for a HTML part that names no charset. Text that is
+	 * not valid in its code page is converted from the charset the HTML declares
+	 * for itself, else without the characters that are invalid, and at last as
+	 * windows-1252, so that the body is never lost.
+	 *
 	 * @param int    $cpid
 	 * @param string $html
 	 *
@@ -482,7 +488,74 @@ class MAPIUtils {
 			return $html;
 		}
 
-		return Utils::ConvertCodepageStringToUtf8($cpid, $html);
+		$charset = Utils::GetCodepageCharset($cpid);
+		$attempts = [[$charset, "utf-8"]];
+		$declared = self::getHtmlCharset($html);
+		if ($declared !== false) {
+			$attempts[] = [$declared, "utf-8"];
+		}
+		// in us-ascii every special character is invalid, leaving them out is no help
+		if ($cpid != INTERNET_CPID_USASCII) {
+			$attempts[] = [$charset, "utf-8//IGNORE"];
+		}
+		$attempts[] = ["windows-1252", "utf-8//IGNORE"];
+		// every byte is a character in iso-8859-1, this one cannot fail
+		$attempts[] = ["iso-8859-1", "utf-8"];
+		foreach ($attempts as $n => [$from, $to]) {
+			$utf8 = self::iconvQuiet($from, $to, $html);
+			if ($utf8 !== false) {
+				if ($n > 0) {
+					SLog::Write(LOGLEVEL_INFO, sprintf("MAPIUtils::ConvertHtmlToUtf8(): HTML is not valid %s (code page %d), converted from %s%s", $charset, $cpid, $from, $from == $charset ? " without the invalid characters" : ""));
+				}
+
+				return $utf8;
+			}
+		}
+
+		return $html;
+	}
+
+	/**
+	 * Returns the charset a HTML document declares for itself in a meta tag.
+	 * As in a browser only the first 1024 bytes are looked at, and iso-8859-1
+	 * means windows-1252, which has the euro sign and the typographic quotes
+	 * where the other has control characters.
+	 *
+	 * @param string $html
+	 *
+	 * @return false|string
+	 */
+	private static function getHtmlCharset($html) {
+		if (!preg_match('/<meta\b[^>]*\bcharset\s*=\s*["\']?\s*([\w.:-]+)/i', substr($html, 0, 1024), $meta)) {
+			return false;
+		}
+		if (preg_match('/^(iso[-_]?8859[-_]?1|latin1)$/i', $meta[1])) {
+			return "windows-1252";
+		}
+
+		// the tag was found as ASCII, a charset that reads it as something else, like UTF-16, is a wrong statement
+		return self::iconvQuiet($meta[1], "utf-8", $meta[0]) === $meta[0] ? $meta[1] : false;
+	}
+
+	/**
+	 * iconv() without the PHP error that it raises for text that is invalid in
+	 * the charset and for a charset that it does not know.
+	 *
+	 * @param string $from
+	 * @param string $to
+	 * @param string $string
+	 *
+	 * @return false|string
+	 */
+	private static function iconvQuiet($from, $to, $string) {
+		set_error_handler(static fn () => true);
+
+		try {
+			return iconv($from, $to, $string);
+		}
+		finally {
+			restore_error_handler();
+		}
 	}
 
 	/**
