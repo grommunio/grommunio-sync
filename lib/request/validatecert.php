@@ -10,9 +10,13 @@
 
 class ValidateCert extends RequestProcessor {
 	private const MAXCERTIFICATES = 20;
+	private const MAXCHAINLENGTH = 10;
+	private const CRLTIMEOUT = 15; // seconds per request
+	private const CRLMAXSIZE = 10485760;
 
 	private $chain = [];
 	private $chainFile;
+	private $deadline;
 
 	/**
 	 * Handles the ValidateCert command.
@@ -45,6 +49,7 @@ class ValidateCert extends RequestProcessor {
 			$status = SYNC_VALIDATECERTSTATUS_SERVERERROR;
 			$certificates = [];
 		}
+		$this->deadline = time() + self::CRLTIMEOUT;
 
 		self::$encoder->startWBXML();
 		self::$encoder->startTag(SYNC_VALIDATECERT_VALIDATECERT);
@@ -56,7 +61,7 @@ class ValidateCert extends RequestProcessor {
 		foreach ($certificates as $certificate) {
 			self::$encoder->startTag(SYNC_VALIDATECERT_CERTIFICATE);
 			self::$encoder->startTag(SYNC_VALIDATECERT_STATUS);
-			self::$encoder->content($this->validate($certificate));
+			self::$encoder->content($this->validate($certificate, !empty($validateCert->checkCRL)));
 			self::$encoder->endTag(); // SYNC_VALIDATECERT_STATUS
 			self::$encoder->endTag(); // SYNC_VALIDATECERT_CERTIFICATE
 		}
@@ -101,10 +106,11 @@ class ValidateCert extends RequestProcessor {
 	 * Validates a certificate.
 	 *
 	 * @param string $certificate base64 encoded
+	 * @param bool   $checkCRL
 	 *
 	 * @return int SYNC_VALIDATECERTSTATUS_*
 	 */
-	private function validate($certificate) {
+	private function validate($certificate, $checkCRL) {
 		$pem = $this->toPem($certificate);
 		if (!$pem) {
 			return SYNC_VALIDATECERTSTATUS_INCORRECTDIGIDINFO;
@@ -112,7 +118,7 @@ class ValidateCert extends RequestProcessor {
 
 		$valid = $this->checkPurpose($pem, X509_PURPOSE_SMIME_SIGN);
 		if ($valid === true) {
-			return SYNC_VALIDATECERTSTATUS_SUCCESS;
+			return $checkCRL ? $this->checkRevocation($pem) : SYNC_VALIDATECERTSTATUS_SUCCESS;
 		}
 		if ($valid !== false) {
 			return SYNC_VALIDATECERTSTATUS_SERVERERROR;
@@ -144,5 +150,109 @@ class ValidateCert extends RequestProcessor {
 			defined('CAINFO') && CAINFO ? [CAINFO] : [],
 			$this->chainFile ? stream_get_meta_data($this->chainFile)['uri'] : null
 		);
+	}
+
+	/**
+	 * Checks a certificate and its issuers for revocation.
+	 *
+	 * @param string $pem
+	 *
+	 * @return int SYNC_VALIDATECERTSTATUS_*
+	 */
+	private function checkRevocation($pem) {
+		for ($depth = 0; $depth < self::MAXCHAINLENGTH; ++$depth) {
+			// root
+			if (openssl_x509_verify($pem, $pem) === 1) {
+				return SYNC_VALIDATECERTSTATUS_SUCCESS;
+			}
+			$issuer = $this->findIssuer($pem);
+			if (!$issuer) {
+				return SYNC_VALIDATECERTSTATUS_DIGIDREVSTATUSUNVALIDATED;
+			}
+
+			$status = SYNC_VALIDATECERTSTATUS_DIGIDREVSTATUSUNVALIDATED;
+			$revoked = null;
+			$extensions = openssl_x509_parse($pem)['extensions'] ?? [];
+			preg_match_all('/URI:(https?:\/\/\S+)/i', $extensions['crlDistributionPoints'] ?? '', $matches);
+			foreach ($matches[1] as $url) {
+				$data = $this->download($url);
+				if ($data === false) {
+					$status = SYNC_VALIDATECERTSTATUS_DIGIDSERVERUNAVAILABLE;
+
+					continue;
+				}
+				$revoked = Crl::IsRevoked($data, $url, $pem, $issuer);
+				if ($revoked !== null) {
+					break;
+				}
+			}
+			if ($revoked === null) {
+				return $status;
+			}
+			if ($revoked) {
+				return $depth == 0 ? SYNC_VALIDATECERTSTATUS_DIGIDREVOKED : SYNC_VALIDATECERTSTATUS_DIGIDINCHAINREVOKED;
+			}
+			$pem = $issuer;
+		}
+
+		return SYNC_VALIDATECERTSTATUS_DIGIDREVSTATUSUNVALIDATED;
+	}
+
+	/**
+	 * Finds the issuer in the chain or the trusted roots.
+	 *
+	 * @param string $pem
+	 *
+	 * @return false|string
+	 */
+	private function findIssuer($pem) {
+		foreach ($this->chain as $candidate) {
+			// do not open URLs of untrusted certificates
+			if (openssl_x509_verify($pem, $candidate) === 1 && $this->checkPurpose($candidate, X509_PURPOSE_ANY) === true) {
+				return $candidate;
+			}
+		}
+
+		$locations = openssl_get_cert_locations();
+		$paths = [$locations['default_cert_file'], $locations['default_cert_dir']];
+		if (defined('CAINFO') && CAINFO) {
+			array_unshift($paths, CAINFO);
+		}
+		foreach ($paths as $path) {
+			foreach (is_dir($path) ? glob($path . '/*.[0-9]') : [$path] as $file) {
+				preg_match_all('/-----BEGIN ((?:TRUSTED )?CERTIFICATE)-----[^-]+-----END \1-----/', (string) @file_get_contents($file), $matches);
+				foreach ($matches[0] as $candidate) {
+					if (openssl_x509_verify($pem, $candidate) === 1 && openssl_x509_export($candidate, $issuer)) {
+						return $issuer;
+					}
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Downloads a CRL.
+	 *
+	 * @param string $url
+	 *
+	 * @return false|string
+	 */
+	private function download($url) {
+		$data = '';
+		$remaining = $this->deadline - time();
+		$context = stream_context_create(['http' => ['timeout' => max(1, $remaining), 'follow_location' => 0]]);
+		$stream = $remaining > 0 ? @fopen($url, 'r', false, $context) : false;
+		while ($stream && !feof($stream) && time() < $this->deadline && strlen($data) <= self::CRLMAXSIZE) {
+			$data .= fread($stream, 65536);
+		}
+		if (!$stream || !feof($stream) || $data === '') {
+			SLog::Write(LOGLEVEL_WARN, sprintf("ValidateCert->download(): Unable to download the CRL from '%s'", $url));
+
+			return false;
+		}
+
+		return $data;
 	}
 }
